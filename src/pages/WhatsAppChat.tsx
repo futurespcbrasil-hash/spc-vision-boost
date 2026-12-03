@@ -533,6 +533,7 @@ const WhatsAppChat = () => {
 
   // New conversation modal
   const [newChatOpen, setNewChatOpen] = useState(false);
+  const [newChatInstanceId, setNewChatInstanceId] = useState('');
   const [newChatSearch, setNewChatSearch] = useState('');
   const [newChatName, setNewChatName] = useState('');
   const [newChatNumber, setNewChatNumber] = useState('');
@@ -687,6 +688,13 @@ const WhatsAppChat = () => {
         || list[0]?.id
         || '';
       setInstanceId(defaultInstance);
+
+      // A instância usada na última Nova conversa é uma preferência separada
+      // da instância atualmente aberta na caixa de entrada.
+      const newChatStorageKey = `whatsapp_new_chat_instance_${user.id}`;
+      const savedNewChatId = localStorage.getItem(newChatStorageKey);
+      const savedNewChatInstance = list.find((item) => item.id === savedNewChatId);
+      setNewChatInstanceId(savedNewChatInstance?.id || defaultInstance);
     })();
     return () => { cancelled = true; };
   }, [user?.id]);
@@ -695,6 +703,13 @@ const WhatsAppChat = () => {
     if (!user?.id || !instanceId) return;
     localStorage.setItem(`whatsapp_chat_instance_${user.id}`, instanceId);
   }, [instanceId, user?.id]);
+
+  useEffect(() => {
+    if (!user?.id || !newChatInstanceId) return;
+    try {
+      localStorage.setItem(`whatsapp_new_chat_instance_${user.id}`, newChatInstanceId);
+    } catch { /* armazenamento indisponível */ }
+  }, [newChatInstanceId, user?.id]);
 
 
   useEffect(() => {
@@ -1583,18 +1598,18 @@ const WhatsAppChat = () => {
   const saveNewChatContact = async () => {
     const name = newChatName.trim();
     const digits = collapseRepeatedPhoneDigits(newChatNumber);
-    if (!name || digits.length < 10 || digits.length > 13 || !instanceId) return;
+    if (!name || digits.length < 10 || digits.length > 13 || !newChatInstanceId) return;
     const number = digits.length <= 11 ? `55${digits}` : digits;
     const phone = canonicalWhatsAppPhone(number);
     if (phone.length < 10 || phone.length > 13) return;
     try {
       const { error } = await supabase.from('whatsapp_contacts').upsert({
-        instance_id: instanceId, wa_number: phone, name, push_name: null,
+        instance_id: newChatInstanceId, wa_number: phone, name, push_name: null,
         avatar_url: null, is_group: false, updated_at: new Date().toISOString(),
       }, { onConflict: 'instance_id,wa_number' });
       if (error) throw error;
       const { data: existing, error: lookupError } = await supabase.from('whatsapp_chats')
-        .select('id').eq('instance_id', instanceId).eq('wa_chat_id', `${number}@c.us`).maybeSingle();
+        .select('id').eq('instance_id', newChatInstanceId).eq('wa_chat_id', `${number}@c.us`).maybeSingle();
       if (lookupError) throw lookupError;
       if (existing?.id) {
         const { error: chatError } = await supabase.from('whatsapp_chats')
@@ -1610,7 +1625,12 @@ const WhatsAppChat = () => {
   // ── Nova conversa ───────────────────────────────────────
   const handleStartNewChat = async () => {
     const digits = collapseRepeatedPhoneDigits(newChatNumber);
-    if (!digits || !instanceId) return;
+    if (!digits || !newChatInstanceId) return;
+    const targetInstance = instances.find((item) => item.id === newChatInstanceId);
+    if (!targetInstance || targetInstance.status !== 'connected') {
+      toast({ title: 'Instância indisponível', description: 'Selecione uma instância conectada para iniciar a conversa.', variant: 'destructive' });
+      return;
+    }
     const number = digits.length <= 11 ? `55${digits}` : digits;
     const contactName = newChatName.trim();
     if (contactName) await saveNewChatContact();
@@ -1621,22 +1641,22 @@ const WhatsAppChat = () => {
           if (item.media_url) {
             let mediaUrl = item.media_url;
             try {
-              const resolved = await waha.resolveMedia(instanceId, item.id);
+              const resolved = await waha.resolveMedia(newChatInstanceId, item.id);
               if (typeof resolved?.url === 'string' && resolved.url) mediaUrl = resolved.url;
             } catch (resolveError) {
               console.warn('[WhatsApp] Não foi possível renovar mídia para encaminhar; tentando URL atual.', item.id, resolveError);
             }
             await waha.sendMedia(
-              instanceId, number, mediaUrl, item.message_type || 'document',
+              newChatInstanceId, number, mediaUrl, item.message_type || 'document',
               item.text?.trim() || undefined, item.media_mime || 'application/octet-stream',
               item.media_filename || (item.media_mime?.startsWith('image/') ? 'imagem' : 'arquivo')
             );
           } else if (item.text?.trim()) {
-            await waha.sendText(instanceId, number, item.text.trim());
+            await waha.sendText(newChatInstanceId, number, item.text.trim());
           }
         }
         if (newChatMessage.trim()) {
-          await waha.sendText(instanceId, number, newChatMessage.trim());
+          await waha.sendText(newChatInstanceId, number, newChatMessage.trim());
         }
       } else if (newChatMessage.trim()) {
         await waha.sendText(instanceId, number, newChatMessage.trim());
@@ -1647,7 +1667,7 @@ const WhatsAppChat = () => {
       setSearch('');
       await loadChats();
       const { data } = await supabase.from('whatsapp_chats').select('*')
-        .eq('instance_id', instanceId).ilike('contact_number', `%${digits}%`).limit(1);
+        .eq('instance_id', newChatInstanceId).ilike('contact_number', `%${digits}%`).limit(1);
       let chat = (data as Chat[])?.[0];
       if (chat && contactName) {
         const { error: chatNameError } = await supabase.from('whatsapp_chats')
@@ -3266,6 +3286,25 @@ const WhatsAppChat = () => {
         </DialogHeader>
 
         <div className="space-y-4 py-1">
+          <div className="space-y-1">
+            <Label htmlFor="new-chat-instance">Enviar pela instância</Label>
+            <select
+              id="new-chat-instance"
+              value={newChatInstanceId}
+              onChange={e => setNewChatInstanceId(e.target.value)}
+              disabled={startingChat || instances.length === 0}
+              className="w-full h-10 rounded-md border border-input bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              {instances.length === 0 && <option value="">Nenhuma instância disponível</option>}
+              {instances.map(instance => (
+                <option key={instance.id} value={instance.id}>
+                  {instance.name} — {instance.status === 'connected' ? 'Conectada' : instance.status === 'connecting' ? 'Conectando' : 'Desconectada'}
+                </option>
+              ))}
+            </select>
+            <p className="text-xs text-muted-foreground">A última instância escolhida fica salva para suas próximas conversas.</p>
+          </div>
+
           <div className="space-y-1">
             <Label>Buscar nas conversas</Label>
             <div className="relative">
