@@ -1641,7 +1641,7 @@ const WhatsAppChat = () => {
           if (item.media_url) {
             let mediaUrl = item.media_url;
             try {
-              const resolved = await waha.resolveMedia(newChatInstanceId, item.id);
+              const resolved = await waha.resolveMedia(selected?.instance_id || instanceId, item.id);
               if (typeof resolved?.url === 'string' && resolved.url) mediaUrl = resolved.url;
             } catch (resolveError) {
               console.warn('[WhatsApp] Não foi possível renovar mídia para encaminhar; tentando URL atual.', item.id, resolveError);
@@ -1659,7 +1659,7 @@ const WhatsAppChat = () => {
           await waha.sendText(newChatInstanceId, number, newChatMessage.trim());
         }
       } else if (newChatMessage.trim()) {
-        await waha.sendText(instanceId, number, newChatMessage.trim());
+        await waha.sendText(newChatInstanceId, number, newChatMessage.trim());
       }
       // O atalho do lead abre esta tela com a busca preenchida pelo telefone.
       // Depois do envio, limpamos a busca para restaurar a caixa de entrada completa,
