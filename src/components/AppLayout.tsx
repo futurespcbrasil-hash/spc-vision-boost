@@ -1,4 +1,4 @@
-import { ReactNode, useEffect, useRef, useState } from 'react';
+import { ReactNode, Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { Link, Outlet, useLocation } from 'react-router-dom';
 import AppSidebar from './AppSidebar';
 import MobileBottomNav from './MobileBottomNav';
@@ -7,6 +7,9 @@ import { BookOpen, LogOut, Palette, ShieldAlert, UserRound, Users } from 'lucide
 import { supabase } from '@/integrations/supabase/client';
 import { toast } from '@/hooks/use-toast';
 import CRMNotificationBell from '@/components/CRMNotificationBell';
+
+// Mantém a caixa de conversas montada ao navegar entre módulos do CRM.
+const PersistentWhatsAppChat = lazy(() => import('@/pages/WhatsAppChat'));
 
 const moduleForPath = (pathname: string): string | null => {
   if (pathname.startsWith('/manual')) return 'manual';
@@ -42,6 +45,10 @@ const AppLayout = ({ children, noPadding }: { children?: ReactNode; noPadding?: 
   currentPathname.current = location.pathname;
   const { user, canAccessModule, canManageUsers, signOut } = useAuth();
   const [profileActionsOpen, setProfileActionsOpen] = useState(false);
+  const [hasVisitedWhatsApp, setHasVisitedWhatsApp] = useState(() => location.pathname === '/whatsapp');
+  useEffect(() => {
+    if (location.pathname === '/whatsapp') setHasVisitedWhatsApp(true);
+  }, [location.pathname]);
 
   // Unread internal-chat messages update the browser tab title and desktop notification.
   useEffect(() => {
@@ -146,7 +153,18 @@ const AppLayout = ({ children, noPadding }: { children?: ReactNode; noPadding?: 
       <div className="hidden md:block"><AppSidebar /></div>
       <main className={`flex-1 overflow-hidden ${useNoPadding ? 'pb-16 md:pb-0' : 'pb-20 md:pb-0'}`}>
         <div className={useNoPadding ? 'h-full' : 'p-4 sm:p-5 lg:p-7 xl:p-8 max-w-[1600px] mx-auto'}>
-          {allowed ? (children ?? <Outlet />) : (
+          {allowed ? (
+            <>
+              {hasVisitedWhatsApp && canAccessModule('whatsapp') && (
+                <div className={location.pathname === '/whatsapp' ? 'h-full min-h-0' : 'hidden'} aria-hidden={location.pathname !== '/whatsapp'}>
+                  <Suspense fallback={<div className="min-h-[50vh] flex items-center justify-center text-sm text-muted-foreground">Carregando conversas...</div>}>
+                    <PersistentWhatsAppChat />
+                  </Suspense>
+                </div>
+              )}
+              {children ?? <Outlet />}
+            </>
+          ) : (
             <div className="min-h-[50vh] flex flex-col items-center justify-center text-center p-8">
               <ShieldAlert size={42} className="text-muted-foreground mb-4" />
               <h1 className="text-xl font-semibold">Acesso não autorizado</h1>
