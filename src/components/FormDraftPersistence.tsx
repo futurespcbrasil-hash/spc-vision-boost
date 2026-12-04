@@ -143,7 +143,6 @@ export default function FormDraftPersistence() {
     scheduleRestore();
 
     return () => {
-      onHide();
       document.removeEventListener('input', onEdit, true);
       document.removeEventListener('change', onEdit, true);
       document.removeEventListener('reset', onReset, true);
