@@ -4,54 +4,39 @@ import { useAuth } from '@/hooks/useAuth';
 
 type DraftValue = { key: string; value: string; checked?: boolean; kind: 'value' | 'checked' };
 type DraftSnapshot = { savedAt: number; values: DraftValue[] };
+const PREFIX = 'spc-vision-form-draft-v2';
+const MAX_AGE = 7 * 24 * 60 * 60 * 1000;
 
-const STORAGE_PREFIX = 'spc-vision-form-draft-v1';
-const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+type Control = HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
 
-const eligible = (element: Element): element is HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement => {
+const isControl = (element: Element): element is Control => {
   if (element instanceof HTMLTextAreaElement || element instanceof HTMLSelectElement) return true;
   if (!(element instanceof HTMLInputElement)) return false;
   const type = (element.type || 'text').toLowerCase();
   if (['password', 'hidden', 'file', 'submit', 'button', 'reset', 'image'].includes(type)) return false;
-  const sensitive = [element.name, element.id, element.autocomplete, element.getAttribute('aria-label') || '']
-    .join(' ').toLowerCase();
-  if (/password|senha|token|secret|authorization|cartao|cartão|credit.?card|cvv|cvc/.test(sensitive)) return false;
-  return true;
+  const identity = [element.name, element.id, element.autocomplete, element.getAttribute('aria-label') || ''].join(' ').toLowerCase();
+  return !/password|senha|token|secret|authorization|cartao|cartão|credit.?card|cvv|cvc/.test(identity);
 };
 
-const fieldIdentity = (element: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement, index: number) => {
-  const explicit = element.getAttribute('data-draft-key') || element.name || element.id ||
+const identity = (element: Control, index: number) => {
+  const label = element.getAttribute('data-draft-key') || element.name || element.id ||
     element.getAttribute('aria-label') || element.getAttribute('placeholder');
-  return explicit ? `${element.tagName.toLowerCase()}:${explicit}#${index}` : `${element.tagName.toLowerCase()}:index-${index}`;
+  return label ? `${element.tagName.toLowerCase()}:${label}#${index}` : `${element.tagName.toLowerCase()}:index-${index}`;
 };
 
 const formIdentity = (form: HTMLFormElement | null, forms: HTMLFormElement[]) => {
-  if (!form) return 'page-fields';
-  const explicit = form.getAttribute('data-draft-key') || form.id || form.getAttribute('name');
-  return explicit ? `form:${explicit}` : `form:index-${forms.indexOf(form)}`;
+  if (!form) return 'page';
+  const label = form.getAttribute('data-draft-key') || form.id || form.getAttribute('name');
+  return label ? `form:${label}` : `form:index-${forms.indexOf(form)}`;
 };
 
-const storageKey = (userId: string, route: string, formKey: string) =>
-  `${STORAGE_PREFIX}:${userId}:${encodeURIComponent(route)}:${encodeURIComponent(formKey)}`;
+const keyFor = (userId: string, route: string, form: string) =>
+  `${PREFIX}:${userId}:${encodeURIComponent(route)}:${encodeURIComponent(form)}`;
 
-const readSnapshot = (key: string): DraftSnapshot | null => {
-  try {
-    const raw = localStorage.getItem(key);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as DraftSnapshot;
-    if (!parsed || !Array.isArray(parsed.values) || Date.now() - parsed.savedAt > MAX_AGE_MS) {
-      localStorage.removeItem(key);
-      return null;
-    }
-    return parsed;
-  } catch { return null; }
-};
-
-const setNativeValue = (element: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement, value: string) => {
+const setValue = (element: Control, value: string) => {
   const prototype = element instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype
     : element instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
-  const setter = Object.getOwnPropertyDescriptor(prototype, 'value')?.set;
-  setter?.call(element, value);
+  Object.getOwnPropertyDescriptor(prototype, 'value')?.set?.call(element, value);
   element.dispatchEvent(new Event('input', { bubbles: true }));
   element.dispatchEvent(new Event('change', { bubbles: true }));
 };
@@ -62,110 +47,112 @@ export default function FormDraftPersistence() {
 
   useEffect(() => {
     if (!user?.id) return;
-    const route = `${location.pathname}${location.search}`;
+    const route = location.pathname;
+    const restored = new WeakSet<Element>();
     let restoreTimer: number | undefined;
-    let restored = false;
 
-    const getControls = (form: HTMLFormElement | null) => {
-      const scope: ParentNode = form || document;
-      return Array.from(scope.querySelectorAll('input, textarea, select')).filter((element): element is HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement => eligible(element) && (form !== null || !element.closest('form')));
+    const controlsFor = (form: HTMLFormElement | null): Control[] => {
+      const root: ParentNode = form || document;
+      return Array.from(root.querySelectorAll('input,textarea,select'))
+        .filter((item): item is Control => isControl(item) && (form !== null || !item.closest('form')));
     };
 
-    const persistForm = (form: HTMLFormElement | null) => {
+    const saveForm = (form: HTMLFormElement | null) => {
       const forms = Array.from(document.forms);
-      const formKey = formIdentity(form, forms);
-      const controls = getControls(form);
-      const values: DraftValue[] = controls.map((element, index) => {
-        const key = fieldIdentity(element, index);
+      const formKey = keyFor(user.id, route, formIdentity(form, forms));
+      const values = controlsFor(form).map((element, index): DraftValue => {
+        const fieldKey = identity(element, index);
         if (element instanceof HTMLInputElement && ['checkbox', 'radio'].includes(element.type)) {
-          return { key, value: element.value, checked: element.checked, kind: 'checked' };
+          return { key: fieldKey, value: element.value, checked: element.checked, kind: 'checked' };
         }
-        return { key, value: element.value, kind: 'value' };
+        return { key: fieldKey, value: element.value, kind: 'value' };
       });
-      const key = storageKey(user.id, route, formKey);
       try {
         if (values.some(item => item.kind === 'checked' ? item.checked : item.value !== '')) {
-          localStorage.setItem(key, JSON.stringify({ savedAt: Date.now(), values } satisfies DraftSnapshot));
+          localStorage.setItem(formKey, JSON.stringify({ savedAt: Date.now(), values } satisfies DraftSnapshot));
         } else {
-          localStorage.removeItem(key);
+          localStorage.removeItem(formKey);
         }
       } catch (error) {
-        console.warn('[CRM] Não foi possível salvar o rascunho do formulário:', error);
+        console.warn('[CRM] Falha ao salvar rascunho local:', error);
       }
     };
 
-    const restoreForm = (form: HTMLFormElement | null) => {
+    const restorePending = () => {
+      restoreTimer = undefined;
       const forms = Array.from(document.forms);
-      const formKey = formIdentity(form, forms);
-      const snapshot = readSnapshot(storageKey(user.id, route, formKey));
-      if (!snapshot) return;
-      const controls = getControls(form);
-      const values = new Map(snapshot.values.map(item => [item.key, item]));
-      controls.forEach((element, index) => {
-        const saved = values.get(fieldIdentity(element, index));
-        if (!saved) return;
-        if (saved.kind === 'checked' && element instanceof HTMLInputElement) {
-          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked')?.set;
-          setter?.call(element, !!saved.checked);
-          element.dispatchEvent(new Event('change', { bubbles: true }));
-        } else if (saved.kind === 'value' && !(element instanceof HTMLInputElement && ['checkbox', 'radio'].includes(element.type))) {
-          setNativeValue(element, saved.value);
-        }
-      });
-    };
-
-    const restoreAll = () => {
-      if (restored) return;
-      const forms = Array.from(document.forms);
-      if (!forms.length && !document.querySelector('input, textarea, select')) return;
-      restored = true;
-      forms.forEach(form => restoreForm(form));
-      restoreForm(null);
+      const restoreScope = (form: HTMLFormElement | null) => {
+        const formKey = keyFor(user.id, route, formIdentity(form, forms));
+        let snapshot: DraftSnapshot | null = null;
+        try {
+          const raw = localStorage.getItem(formKey);
+          if (raw) {
+            snapshot = JSON.parse(raw) as DraftSnapshot;
+            if (!snapshot || !Array.isArray(snapshot.values) || Date.now() - snapshot.savedAt > MAX_AGE) {
+              localStorage.removeItem(formKey);
+              snapshot = null;
+            }
+          }
+        } catch { snapshot = null; }
+        const saved = new Map((snapshot?.values || []).map(item => [item.key, item]));
+        controlsFor(form).forEach((element, index) => {
+          if (restored.has(element)) return;
+          restored.add(element);
+          const item = saved.get(identity(element, index));
+          if (!item) return;
+          if (item.kind === 'checked' && element instanceof HTMLInputElement) {
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked')?.set?.call(element, !!item.checked);
+            element.dispatchEvent(new Event('change', { bubbles: true }));
+          } else if (item.kind === 'value' && !(element instanceof HTMLInputElement && ['checkbox', 'radio'].includes(element.type))) {
+            setValue(element, item.value);
+          }
+        });
+      };
+      forms.forEach(restoreScope);
+      restoreScope(null);
     };
 
     const scheduleRestore = () => {
-      if (restoreTimer) window.clearTimeout(restoreTimer);
-      restoreTimer = window.setTimeout(restoreAll, 250);
+      if (restoreTimer !== undefined) window.clearTimeout(restoreTimer);
+      restoreTimer = window.setTimeout(restorePending, 300);
     };
 
-    const onInput = (event: Event) => {
+    const onEdit = (event: Event) => {
       const target = event.target;
-      if (!(target instanceof Element) || !eligible(target)) return;
-      persistForm(target.closest('form'));
+      if (!(target instanceof Element) || !isControl(target)) return;
+      saveForm(target.closest('form'));
+    };
+    const onHide = () => {
+      Array.from(document.forms).forEach(form => saveForm(form));
+      saveForm(null);
     };
     const onReset = (event: Event) => {
-      const form = event.target instanceof HTMLFormElement ? event.target : null;
-      if (!form) return;
-      const key = storageKey(user.id, route, formIdentity(form, Array.from(document.forms)));
-      try { localStorage.removeItem(key); } catch { /* armazenamento indisponível */ }
-    };
-    const onPageHide = () => {
-      const forms = Array.from(document.forms);
-      forms.forEach(form => persistForm(form));
-      persistForm(null);
+      if (!(event.target instanceof HTMLFormElement)) return;
+      const key = keyFor(user.id, route, formIdentity(event.target, Array.from(document.forms)));
+      try { localStorage.removeItem(key); } catch { /* localStorage indisponível */ }
     };
 
-    document.addEventListener('input', onInput, true);
-    document.addEventListener('change', onInput, true);
+    document.addEventListener('input', onEdit, true);
+    document.addEventListener('change', onEdit, true);
     document.addEventListener('reset', onReset, true);
-    window.addEventListener('pagehide', onPageHide);
-    document.addEventListener('visibilitychange', onPageHide);
+    window.addEventListener('pagehide', onHide);
+    document.addEventListener('visibilitychange', onHide);
 
     const observer = new MutationObserver(scheduleRestore);
     observer.observe(document.body, { childList: true, subtree: true });
     scheduleRestore();
 
     return () => {
-      onPageHide();
-      document.removeEventListener('input', onInput, true);
-      document.removeEventListener('change', onInput, true);
+      onHide();
+      document.removeEventListener('input', onEdit, true);
+      document.removeEventListener('change', onEdit, true);
       document.removeEventListener('reset', onReset, true);
-      window.removeEventListener('pagehide', onPageHide);
-      document.removeEventListener('visibilitychange', onPageHide);
+      window.removeEventListener('pagehide', onHide);
+      document.removeEventListener('visibilitychange', onHide);
       observer.disconnect();
-      if (restoreTimer) window.clearTimeout(restoreTimer);
+      if (restoreTimer !== undefined) window.clearTimeout(restoreTimer);
     };
-  }, [user?.id, location.pathname, location.search]);
+  }, [user?.id, location.pathname]);
 
   return null;
 }
