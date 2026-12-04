@@ -658,6 +658,17 @@ const WhatsAppChat = () => {
     } catch { /* armazenamento indisponível ou quota excedida */ }
   }, [text, selected?.id]);
 
+  // Persiste o rascunho quando a aba é suspensa ou a página é fechada.
+  useEffect(() => {
+    const persistDraft = () => {
+      if (!activeDraftKey.current || !selectedRef.current?.id) return;
+      try { if (text) localStorage.setItem(activeDraftKey.current, text); else localStorage.removeItem(activeDraftKey.current); } catch { /* mantém em memória */ }
+    };
+    window.addEventListener('pagehide', persistDraft);
+    document.addEventListener('visibilitychange', persistDraft);
+    return () => { persistDraft(); window.removeEventListener('pagehide', persistDraft); document.removeEventListener('visibilitychange', persistDraft); };
+  }, [text]);
+
   // Load instances
   useEffect(() => {
     if (!user?.id) return;
@@ -2703,7 +2714,7 @@ const WhatsAppChat = () => {
                     return (
                       <React.Fragment key={m.id}>
                       {showDateDivider && <div className="sticky top-1 z-10 flex justify-center py-1"><span className="rounded-full border bg-background/90 px-3 py-1 text-[10px] font-medium text-muted-foreground shadow-sm">{dateLabel}</span></div>}
-                      <div id={`whatsapp-message-${m.id}`} className={`flex ${m.from_me ? 'justify-end' : 'justify-start'}`}>
+                      <div id={`whatsapp-message-${m.id}`} className={`group flex ${m.from_me ? 'justify-end' : 'justify-start'}`}>
                         <div
                           className={`max-w-[85%] md:max-w-[70%] p-3 shadow-xs rounded-2xl text-xs space-y-1 ${
                             m.from_me
