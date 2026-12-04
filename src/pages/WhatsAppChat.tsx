@@ -875,8 +875,15 @@ const WhatsAppChat = () => {
     const ch = supabase.channel('wa-unread-global')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'whatsapp_chats' }, scheduleLoad)
       .subscribe();
-    const poll = window.setInterval(() => { if (document.visibilityState === 'visible') void load(); }, 120000);
-    const onVisible = () => { if (document.visibilityState === 'visible') void load(); };
+    const poll = window.setInterval(() => { if (document.visibilityState === 'visible') void load(); }, 300000);
+    // Alternar de aba não deve disparar uma consulta global. Realtime continua ativo;
+    // a sincronização de retorno só ocorre após uma ausência prolongada.
+    let lastVisibleSync = Date.now();
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible' || Date.now() - lastVisibleSync < 300000) return;
+      lastVisibleSync = Date.now();
+      void load();
+    };
     document.addEventListener('visibilitychange', onVisible);
     return () => {
       window.clearInterval(poll);
@@ -1082,9 +1089,12 @@ const WhatsAppChat = () => {
     // Fallback: garante atualização mesmo se o realtime cair
     const poll = window.setInterval(() => {
       if (document.visibilityState === 'visible') void loadChats();
-    }, 60000);
+    }, 300000);
+    let lastVisibleSync = Date.now();
     const refreshWhenVisible = () => {
-      if (document.visibilityState === 'visible') void loadChats();
+      if (document.visibilityState !== 'visible' || Date.now() - lastVisibleSync < 300000) return;
+      lastVisibleSync = Date.now();
+      void loadChats();
     };
     document.addEventListener('visibilitychange', refreshWhenVisible);
     return () => {
@@ -1480,9 +1490,12 @@ const WhatsAppChat = () => {
     // Realtime é o caminho rápido; a consulta de fallback roda menos e só com a aba visível.
     const poll = window.setInterval(() => {
       if (document.visibilityState === 'visible') void loadMessages(chatId, true);
-    }, 60000);
+    }, 300000);
+    let lastVisibleSync = Date.now();
     const refreshMessagesWhenVisible = () => {
-      if (document.visibilityState === 'visible' && !cancelled) void loadMessages(chatId, true);
+      if (document.visibilityState !== 'visible' || cancelled || Date.now() - lastVisibleSync < 300000) return;
+      lastVisibleSync = Date.now();
+      void loadMessages(chatId, true);
     };
     document.addEventListener('visibilitychange', refreshMessagesWhenVisible);
     // Realtime e polling do Supabase mantêm a conversa atualizada sem chamadas WAHA periódicas.
