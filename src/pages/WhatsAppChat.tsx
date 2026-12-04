@@ -1056,7 +1056,7 @@ const WhatsAppChat = () => {
     // Fallback: garante atualização mesmo se o realtime cair
     const poll = window.setInterval(() => {
       if (document.visibilityState === 'visible') void loadChats();
-    }, 30000);
+    }, 60000);
     const refreshWhenVisible = () => {
       if (document.visibilityState === 'visible') void loadChats();
     };
