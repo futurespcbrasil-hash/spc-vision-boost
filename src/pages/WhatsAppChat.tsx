@@ -843,23 +843,47 @@ const WhatsAppChat = () => {
     supabase.from('whatsapp_quick_replies').select('*').then(({ data }) => setQuickReplies((data as QuickReply[]) || []));
   }, [user]);
 
-  // Não lidas por instância (badge no seletor de instâncias)
+  // Não lidas por instância: Realtime é prioritário; fallback mais espaçado e com debounce.
   useEffect(() => {
+    let running = false;
+    let pending = false;
+    let realtimeTimer: number | undefined;
     const load = async () => {
-      const { data } = await supabase.from('whatsapp_chats')
-        .select('instance_id,unread_count').gt('unread_count', 0);
-      const map: Record<string, number> = {};
-      (data as { instance_id: string; unread_count: number }[] | null)?.forEach(r => {
-        map[r.instance_id] = (map[r.instance_id] || 0) + (r.unread_count || 0);
-      });
-      setInstanceUnread(map);
+      if (running) { pending = true; return; }
+      running = true;
+      try {
+        const { data, error } = await supabase.from('whatsapp_chats')
+          .select('instance_id,unread_count').gt('unread_count', 0);
+        if (error) throw error;
+        const map: Record<string, number> = {};
+        (data as { instance_id: string; unread_count: number }[] | null)?.forEach(r => {
+          map[r.instance_id] = (map[r.instance_id] || 0) + (r.unread_count || 0);
+        });
+        setInstanceUnread(map);
+      } catch (error) {
+        console.warn('[WhatsApp] Não foi possível atualizar os contadores de não lidas:', error);
+      } finally {
+        running = false;
+        if (pending) { pending = false; void load(); }
+      }
     };
-    load();
+    const scheduleLoad = () => {
+      if (realtimeTimer) window.clearTimeout(realtimeTimer);
+      realtimeTimer = window.setTimeout(() => { void load(); }, 350);
+    };
+    void load();
     const ch = supabase.channel('wa-unread-global')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'whatsapp_chats' }, () => load())
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'whatsapp_chats' }, scheduleLoad)
       .subscribe();
-    const poll = window.setInterval(() => { if (document.visibilityState === 'visible') void load(); }, 30000);
-    return () => { window.clearInterval(poll); supabase.removeChannel(ch); };
+    const poll = window.setInterval(() => { if (document.visibilityState === 'visible') void load(); }, 120000);
+    const onVisible = () => { if (document.visibilityState === 'visible') void load(); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.clearInterval(poll);
+      if (realtimeTimer) window.clearTimeout(realtimeTimer);
+      document.removeEventListener('visibilitychange', onVisible);
+      supabase.removeChannel(ch);
+    };
   }, []);
 
   // Load chats
@@ -1438,7 +1462,7 @@ const WhatsAppChat = () => {
     // Realtime é o caminho rápido; a consulta de fallback roda menos e só com a aba visível.
     const poll = window.setInterval(() => {
       if (document.visibilityState === 'visible') void loadMessages(chatId, true);
-    }, 30000);
+    }, 60000);
     const refreshMessagesWhenVisible = () => {
       if (document.visibilityState === 'visible' && !cancelled) void loadMessages(chatId, true);
     };
