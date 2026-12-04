@@ -815,6 +815,9 @@ const WhatsAppChat = () => {
           return;
         }
         if (message.media_url) {
+          // Nunca baixar diretamente a URL original da WAHA: ela pode conter localhost.
+          // Resolve/arquiva a mídia no storage privado do CRM antes do download.
+          url = await resolveChatMediaUrl(message);
           const response = await fetch(url);
           if (!response.ok) throw new Error('Não foi possível baixar a mídia.');
           url = URL.createObjectURL(await response.blob());
@@ -2994,7 +2997,9 @@ const WhatsAppChat = () => {
                               onClick={async (e) => {
                                 e.preventDefault();
                                 try {
-                                  const response = await fetch(m.media_url!);
+                                  // Links antigos podem apontar para localhost:3000; recuperar pelo proxy autenticado.
+                                  const mediaUrl = await resolveChatMediaUrl(m);
+                                  const response = await fetch(mediaUrl);
                                   if (!response.ok) throw new Error('Falha ao baixar o arquivo');
                                   const blob = await response.blob();
                                   const url = window.URL.createObjectURL(blob);
