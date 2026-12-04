@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { supabase } from '@/integrations/supabase/client';
-import { useAuth } from '@/hooks/useAuth';
+import { useAppState } from '@/context/AppContext';
 import { Users, Handshake, CheckCircle2, TrendingUp, Calendar as CalendarIcon, Headset } from 'lucide-react';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts';
 
@@ -18,9 +18,7 @@ interface VendorPerformance {
 }
 
 const GestorDashboard = () => {
-  const { profile } = useAuth();
-  const [allLeads, setAllLeads] = useState<any[]>([]);
-  const [allEvents, setAllEvents] = useState<any[]>([]);
+  const { leads: allLeads, schedule: allEvents, loading: appDataLoading } = useAppState();
   const [profiles, setProfiles] = useState<any[]>([]);
   const [userRoles, setUserRoles] = useState<any[]>([]);
   const [funnelLabels, setFunnelLabels] = useState<{ key: string; label: string }[]>([]);
@@ -31,15 +29,11 @@ const GestorDashboard = () => {
   useEffect(() => {
     const load = async () => {
       const [leadsRes, eventsRes, profilesRes, rolesRes, indicationsRes, sectorsRes] = await Promise.all([
-        supabase.from('leads').select('*'),
-        supabase.from('schedule_events').select('*'),
-        supabase.from('profiles').select('*'),
+        supabase.from('profiles').select('user_id,display_name,email'),
         supabase.from('user_roles').select('user_id, role'),
         supabase.from('atendimento_indicacoes').select('id, user_id, created_at'),
         supabase.from('sectors').select('key,label'),
       ]);
-      setAllLeads(leadsRes.data || []);
-      setAllEvents(eventsRes.data || []);
       setProfiles(profilesRes.data || []);
       setUserRoles(rolesRes.data || []);
       setSystemIndications(indicationsRes.data || []);
@@ -67,7 +61,6 @@ const GestorDashboard = () => {
       } catch (calendarError) {
         console.error('Erro ao consultar agendamentos de hoje no Google Calendar:', calendarError);
       }
-      if (leadsRes.error) console.error('Erro ao carregar leads do gestor:', leadsRes.error);
       if (rolesRes.error) console.error('Erro ao carregar perfis de acesso:', rolesRes.error);
       if (indicationsRes.error) console.error('Erro ao carregar indicações do sistema:', indicationsRes.error);
       setLoading(false);
@@ -103,7 +96,7 @@ const GestorDashboard = () => {
   // Performance by SPC/commercial vendor.
   const vendorMap = new Map<string, VendorPerformance>();
   allLeads.forEach(lead => {
-    const uid = lead.user_id || 'sem_usuario';
+    const uid = lead.userId || 'sem_usuario';
     if (uid !== 'sem_usuario' && roleMap.get(uid) !== 'vendedor') return;
     if (!vendorMap.has(uid)) {
       const p = profileByUser.get(uid);
@@ -144,7 +137,7 @@ const GestorDashboard = () => {
   const interactionByFunnel = new Map<string, { total: number; fresh: number; warning: number; stale: number }>();
   allLeads.forEach(lead => {
     const funnelKey = String(lead.funnel || 'spc');
-    const lastInteraction = lead.last_interaction_at || lead.created_at;
+    const lastInteraction = lead.lastInteractionAt || lead.createdAt;
     const timestamp = lastInteraction ? new Date(lastInteraction).getTime() : 0;
     const days = timestamp > 0 ? Math.max(0, Math.floor((Date.now() - timestamp) / 86400000)) : 0;
     const current = interactionByFunnel.get(funnelKey) || { total: 0, fresh: 0, warning: 0, stale: 0 };
@@ -156,7 +149,7 @@ const GestorDashboard = () => {
   });
   const interactionSummary = Array.from(interactionByFunnel.entries()).sort((a, b) => a[0].localeCompare(b[0], 'pt-BR'));
 
-  if (loading) {
+  if (loading || appDataLoading) {
     return (
       <div className="flex items-center justify-center h-64">
         <span className="animate-spin w-8 h-8 border-4 border-primary border-t-transparent rounded-full" />
