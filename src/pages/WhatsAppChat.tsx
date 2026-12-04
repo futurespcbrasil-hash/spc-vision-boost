@@ -1538,6 +1538,16 @@ const WhatsAppChat = () => {
     }
   };
 
+  const updateDraftText = (value: string) => {
+    setText(value);
+    const key = activeDraftKey.current;
+    if (!key) return;
+    try {
+      if (value) localStorage.setItem(key, value);
+      else localStorage.removeItem(key);
+    } catch { /* fallback para o estado React e o salvamento do ciclo de vida */ }
+  };
+
   // ── Emoji ───────────────────────────────────────────────
   const insertEmoji = (emoji: string) => {
     setText(prev => prev + emoji);
@@ -3186,7 +3196,7 @@ const WhatsAppChat = () => {
                         ref={inputRef}
                         placeholder="Digite uma mensagem…"
                         value={text}
-                        onChange={e => setText(e.target.value)}
+                        onChange={e => updateDraftText(e.target.value)}
                         onKeyDown={e => e.key === 'Enter' && !e.shiftKey && (e.preventDefault(), handleSend())}
                         className="h-10 text-xs bg-muted/30 border-muted rounded-full px-4 focus-visible:ring-purple-500"
                       />
@@ -3244,7 +3254,7 @@ const WhatsAppChat = () => {
                   <Input 
                     placeholder="Legenda (opcional)" 
                     value={text} 
-                    onChange={e => setText(e.target.value)}
+                    onChange={e => updateDraftText(e.target.value)}
                     onKeyDown={e => e.key === 'Enter' && handleSendPaste()}
                     className="rounded-lg"
                   />
