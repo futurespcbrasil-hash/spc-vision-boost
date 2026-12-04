@@ -133,7 +133,7 @@ const Chat = () => {
       setUnread(counts);
     };
     loadUnread();
-  }, [user, messages]);
+  }, [user]);
 
   // Load messages for selected conversation
   useEffect(() => {
