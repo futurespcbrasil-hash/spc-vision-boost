@@ -59,7 +59,6 @@ const ConsultaSPC = lazyWithRetry(() => import("@/pages/ConsultaSPC"));
 const ConsultaCNPJ = lazyWithRetry(() => import("@/pages/cnpj/ConsultaCNPJ"));
 const ConsultaSintegra = lazyWithRetry(() => import("@/pages/cnpj/ConsultaSintegra"));
 const ConsultaCNPJLote = lazyWithRetry(() => import("@/pages/cnpj/ConsultaCNPJLote"));
-const WhatsAppChat = lazyWithRetry(() => import("@/pages/WhatsAppChat"));
 const WhatsAppInstancias = lazyWithRetry(() => import("@/pages/WhatsAppInstancias"));
 const WhatsAppAjustes = lazyWithRetry(() => import("@/pages/WhatsAppAjustes"));
 const WhatsAppFluxos = lazyWithRetry(() => import("@/pages/WhatsAppFluxos"));
@@ -148,7 +147,7 @@ const ProtectedRoutes = () => {
             <Route path="/consultas/cnpj-lote" element={<ConsultaCNPJLote />} />
             <Route path="/campanhas/email" element={<EmailMarketing />} />
             <Route path="/campanhas/whatsapp" element={<CampanhasWhatsApp />} />
-            <Route path="/whatsapp" element={<WhatsAppChat />} />
+            <Route path="/whatsapp" element={<></>} />
             <Route path="/whatsapp/instancias" element={<WhatsAppInstancias />} />
             <Route path="/whatsapp/ajustes" element={<WhatsAppAjustes />} />
             <Route path="/whatsapp/fluxos" element={<WhatsAppFluxos />} />
