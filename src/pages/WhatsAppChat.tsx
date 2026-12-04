@@ -858,7 +858,7 @@ const WhatsAppChat = () => {
     const ch = supabase.channel('wa-unread-global')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'whatsapp_chats' }, () => load())
       .subscribe();
-    const poll = window.setInterval(load, 15000);
+    const poll = window.setInterval(() => { if (document.visibilityState === 'visible') void load(); }, 30000);
     return () => { window.clearInterval(poll); supabase.removeChannel(ch); };
   }, []);
 
@@ -1032,16 +1032,14 @@ const WhatsAppChat = () => {
     // Fallback: garante atualização mesmo se o realtime cair
     const poll = window.setInterval(() => {
       if (document.visibilityState === 'visible') void loadChats();
-    }, 15000);
+    }, 30000);
     const refreshWhenVisible = () => {
       if (document.visibilityState === 'visible') void loadChats();
     };
-    window.addEventListener('focus', refreshWhenVisible);
     document.addEventListener('visibilitychange', refreshWhenVisible);
     return () => {
       if (t) window.clearTimeout(t);
       window.clearInterval(poll);
-      window.removeEventListener('focus', refreshWhenVisible);
       document.removeEventListener('visibilitychange', refreshWhenVisible);
       supabase.removeChannel(ch);
     };
@@ -1440,7 +1438,7 @@ const WhatsAppChat = () => {
     // Realtime é o caminho rápido; a consulta de fallback roda menos e só com a aba visível.
     const poll = window.setInterval(() => {
       if (document.visibilityState === 'visible') void loadMessages(chatId, true);
-    }, 15000);
+    }, 30000);
     const refreshMessagesWhenVisible = () => {
       if (document.visibilityState === 'visible' && !cancelled) void loadMessages(chatId, true);
     };
