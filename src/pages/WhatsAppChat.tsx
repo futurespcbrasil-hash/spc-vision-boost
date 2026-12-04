@@ -886,18 +886,40 @@ const WhatsAppChat = () => {
     };
   }, []);
 
-  // Load chats
+  // Cache-first: evita caixa vazia enquanto a consulta remota está em andamento.
   const loadChats = async () => {
     const loadSequence = ++chatsLoadSequenceRef.current;
+    const cacheScope = inboxAllInstances ? 'all' : (instanceId || 'none');
+    const chatCacheKey = user?.id ? `whatsapp_chats_cache_${user.id}_${cacheScope}` : '';
+    if (chatCacheKey && chats.length === 0) {
+      try {
+        const rawCache = localStorage.getItem(chatCacheKey);
+        if (rawCache) {
+          const cachedRows = JSON.parse(rawCache) as Chat[];
+          if (Array.isArray(cachedRows) && cachedRows.length) {
+            setChats(cachedRows);
+            setChatsLoaded(true);
+          }
+        }
+      } catch { /* cache inválido será reconstruído */ }
+    }
     const visibleInstanceIds = inboxAllInstances ? instances.map(instance => instance.id) : (instanceId ? [instanceId] : []);
     if (visibleInstanceIds.length === 0) { setChats([]); setSelected(null); setMessages([]); setChatsLoaded(false); return; }
-    const { data, error } = await supabase.from('whatsapp_chats').select('*')
-      .in('instance_id', visibleInstanceIds)
-      .eq('archived', false)
-      .not('last_message_at', 'is', null)
-      .order('is_pinned', { ascending: false })
-      .order('last_message_at', { ascending: false })
-      .limit(500);
+    let { data, error } = await supabase.from('whatsapp_chats').select('*')
+      .in('instance_id', visibleInstanceIds).eq('archived', false)
+      .not('last_message_at', 'is', null).order('is_pinned', { ascending: false })
+      .order('last_message_at', { ascending: false }).limit(500);
+    if (error && loadSequence === chatsLoadSequenceRef.current) {
+      console.warn('[WhatsApp] Falha inicial ao carregar conversas; nova tentativa:', error.message);
+      await new Promise(resolve => window.setTimeout(resolve, 700));
+      if (loadSequence !== chatsLoadSequenceRef.current) return;
+      const retry = await supabase.from('whatsapp_chats').select('*')
+        .in('instance_id', visibleInstanceIds).eq('archived', false)
+        .not('last_message_at', 'is', null).order('is_pinned', { ascending: false })
+        .order('last_message_at', { ascending: false }).limit(500);
+      data = retry.data;
+      error = retry.error;
+    }
     if (loadSequence !== chatsLoadSequenceRef.current) return;
     if (error) {
       console.error('[WhatsApp] Falha ao carregar conversas:', error);
@@ -973,6 +995,10 @@ const WhatsAppChat = () => {
     });
     setChats(list);
     setChatsLoaded(true);
+    if (chatCacheKey) {
+      try { localStorage.setItem(chatCacheKey, JSON.stringify(list)); }
+      catch { /* cache é auxiliar; Supabase permanece como fonte oficial */ }
+    }
     // Ao trocar de instância, nunca manter a conversa da instância anterior aberta.
     const cur = selectedRef.current;
     if (cur && (inboxAllInstances ? visibleInstanceIds.includes(cur.instance_id) : cur.instance_id === instanceId)) {
@@ -1331,17 +1357,9 @@ const WhatsAppChat = () => {
     setSelectedMessageIds([]);
     setSelectionMode(false);
     let cancelled = false;
-    // Carrega primeiro o histórico local para resposta rápida e, em seguida,
-    // sincroniza as mensagens reais da WAHA (até 100) ao abrir cada conversa.
-    const hydrateConversation = async () => {
-      // Mostra o histórico do Supabase sem esperar a WAHA (que pode levar até 25s).
-      await loadMessages(chatId);
-      if (!instanceId || cancelled) return;
-      // A reconciliação remota roda em segundo plano: não bloqueia a abertura da conversa.
-      void waha.getMessages(instanceId, selected.wa_chat_id)
-        .then(() => { if (!cancelled) void loadMessages(chatId, true); })
-        .catch((err: any) => console.warn('[WhatsApp] Sincronização remota em segundo plano falhou:', err?.message || err));
-    };
+    // O histórico persistido no Supabase e os eventos Realtime são a fonte imediata.
+    // Evita consultar WAHA ao abrir cada conversa, reduzindo latência e carga no serviço.
+    const hydrateConversation = async () => { await loadMessages(chatId); };
     void hydrateConversation();
 
     // Foto de perfil: apenas 1 GET por conversa (Ryze /api/profile/getAccount)
@@ -1467,21 +1485,11 @@ const WhatsAppChat = () => {
       if (document.visibilityState === 'visible' && !cancelled) void loadMessages(chatId, true);
     };
     document.addEventListener('visibilitychange', refreshMessagesWhenVisible);
-    // Algumas versões da WAHA não emitem evento de revogação; reconcilia a origem remota
-    // periodicamente para remover mensagens apagadas no celular sem fazer chamadas a cada 5s.
-    const remoteSync = window.setInterval(() => {
-      if (document.visibilityState !== 'visible' || !instanceId || remoteSyncInFlightRef.current.has(chatId)) return;
-      remoteSyncInFlightRef.current.add(chatId);
-      void waha.getMessages(instanceId, selected.wa_chat_id)
-        .then(() => loadMessages(chatId, true))
-        .catch(error => console.warn('[WhatsApp] Sincronização remota periódica falhou:', error?.message || error))
-        .finally(() => { remoteSyncInFlightRef.current.delete(chatId); });
-    }, 180000);
+    // Realtime e polling do Supabase mantêm a conversa atualizada sem chamadas WAHA periódicas.
     return () => {
       cancelled = true;
       document.removeEventListener('visibilitychange', refreshMessagesWhenVisible);
       window.clearInterval(poll);
-      window.clearInterval(remoteSync);
       supabase.removeChannel(ch);
     };
   }, [selected?.id, loadMessages, instanceId, touchLeadInteraction]);
