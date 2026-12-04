@@ -11,6 +11,14 @@ const MAX_LOTE = 25
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 const onlyDigits = (v: unknown) => String(v ?? '').replace(/\D/g, '')
 
+// O Excel pode remover zeros à esquerda quando interpreta CNPJ como número.
+// Recupera entradas com 12 ou 13 dígitos antes de filtrar/consultar.
+const normalizeInputCnpj = (value: unknown): string | null => {
+  const digits = onlyDigits(value)
+  if (digits.length < 12 || digits.length > 14) return null
+  return digits.padStart(14, '0')
+}
+
 function normalize(cnpj: string, data: any, fonte = 'BrasilAPI') {
   const socios = Array.isArray(data?.qsa)
     ? data.qsa.map((s: any) => ({
@@ -195,7 +203,7 @@ Deno.serve(async (req) => {
         ? [body.cnpj]
         : []
 
-    const cnpjs = [...new Set(lista.map(onlyDigits).filter((c) => c.length === 14))]
+    const cnpjs = [...new Set(lista.map(normalizeInputCnpj).filter((c): c is string => Boolean(c)))]
 
     if (cnpjs.length === 0) return json({ error: 'Informe ao menos um CNPJ válido (14 dígitos).' }, 400)
     if (cnpjs.length > MAX_LOTE) return json({ error: `Máximo de ${MAX_LOTE} CNPJs por requisição.` }, 400)
