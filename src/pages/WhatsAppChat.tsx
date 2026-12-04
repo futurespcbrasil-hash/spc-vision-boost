@@ -296,6 +296,7 @@ const renderRichText = (text: string, onNumberClick?: (num: string) => void) => 
 
 const WhatsAppChat = () => {
   const [clipboardFiles, setClipboardFiles] = useState<File[]>([]);
+  const [clipboardMediaType, setClipboardMediaType] = useState<'image' | 'video' | 'document'>('image');
   const { user } = useAuth();
   const { toast } = useToast();
 
@@ -592,7 +593,8 @@ const WhatsAppChat = () => {
       }
       
       if (files.length > 0) {
-        setClipboardFiles(files);
+        setClipboardMediaType('image');
+        setClipboardFiles(prev => [...prev, ...files]);
       }
     };
 
@@ -601,27 +603,21 @@ const WhatsAppChat = () => {
   }, [selected]);
 
   const handleSendPaste = async () => {
-    if (clipboardFiles.length === 0 || !selected || !instanceId || !user) return;
-    
-    setUploading(true);
+    if (clipboardFiles.length === 0 || !selected || !instanceId || !user || uploading) return;
+    setUploading(true); let sent = 0;
     try {
       for (const file of clipboardFiles) {
-        const url = await uploadMedia(file, file.name || 'clipboard-image.png', user.id);
-        await waha.sendMedia(instanceId, selected.wa_chat_id || selected.contact_number, url, 'image', text.trim() || undefined, file.type || 'image/png', file.name || 'imagem.png');
-        await touchLeadInteraction(selected);
+        if (file.size > 25 * 1024 * 1024) { toast({ title: 'Arquivo muito grande', description: file.name + ': limite de 25 MB.', variant: 'destructive' }); continue; }
+        const url = await uploadMedia(file, file.name || 'arquivo', user.id);
+        const type = file.type.startsWith('image/') ? 'image' : file.type.startsWith('video/') ? 'video' : clipboardMediaType;
+        await waha.sendMedia(instanceId, selected.wa_chat_id || selected.contact_number, url, type, sent === 0 ? (text.trim() || undefined) : undefined, file.type || 'application/octet-stream', file.name || 'arquivo');
+        sent += 1; setClipboardFiles(prev => prev.filter(item => item !== file)); await touchLeadInteraction(selected);
       }
-      setClipboardFiles([]);
-      setText('');
-      loadMessages(selected.id);
-      loadChats();
-      toast({ title: 'Imagens enviadas' });
-    } catch (err: any) {
-      toast({ title: 'Falha ao enviar clipboard', description: err.message, variant: 'destructive' });
-    } finally {
-      setUploading(false);
-    }
+      if (sent > 0) { setText(''); loadMessages(selected.id); loadChats(); toast({ title: sent === 1 ? 'Arquivo enviado' : sent + ' arquivos enviados' }); }
+      if (sent === 0) setClipboardFiles([]);
+    } catch (err: any) { toast({ title: sent ? 'Envio parcial' : 'Falha ao enviar arquivos', description: err.message, variant: 'destructive' }); }
+    finally { setUploading(false); }
   };
-
 
 
   const userName = user?.email?.split('@')[0] || 'Diogo';
@@ -1516,6 +1512,21 @@ const WhatsAppChat = () => {
 
   };
 
+  // Reage pela API oficial da WAHA; a confirmação chega pelo webhook message.reaction.
+  const handleReactToMessage = async (message: Message, emoji: string) => {
+    if (!selected || !instanceId || !message.wa_message_id) {
+      toast({ title: 'Não foi possível reagir', description: 'Esta mensagem não possui identificador remoto.', variant: 'destructive' });
+      return;
+    }
+    try {
+      await waha.sendReaction(instanceId, message.id, emoji);
+      toast({ title: 'Reação enviada', description: emoji });
+      void loadMessages(selected.id, true);
+    } catch (error: any) {
+      toast({ title: 'Falha ao reagir à mensagem', description: error?.message || 'Tente novamente.', variant: 'destructive' });
+    }
+  };
+
   // ── Emoji ───────────────────────────────────────────────
   const insertEmoji = (emoji: string) => {
     setText(prev => prev + emoji);
@@ -1523,26 +1534,15 @@ const WhatsAppChat = () => {
   };
 
   // ── Anexos (arquivo, foto, vídeo, câmera) ───────────────
-  const handleFilePicked = async (e: React.ChangeEvent<HTMLInputElement>, mediaType: 'image' | 'video' | 'document' | 'audio') => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file || !selected || !instanceId || !user) return;
-    if (file.size > 25 * 1024 * 1024) {
-      toast({ title: 'Arquivo muito grande', description: 'O limite é de 25 MB.', variant: 'destructive' });
-      return;
-    }
-    setUploading(true);
-    try {
-      const url = await uploadMedia(file, file.name, user.id);
-      await waha.sendMedia(instanceId, selected.wa_chat_id || selected.contact_number, url, mediaType, text.trim() || undefined, file.type, file.name);
-        await touchLeadInteraction(selected);
-      setText('');
-      loadMessages(selected.id);
-      loadChats();
-      toast({ title: 'Arquivo enviado' });
-    } catch (err: any) {
-      toast({ title: 'Falha ao enviar arquivo', description: err.message, variant: 'destructive' });
-    } finally { setUploading(false); }
+  const handleFilePicked = (e: React.ChangeEvent<HTMLInputElement>, mediaType: 'image' | 'video' | 'document' | 'audio') => {
+    const files = Array.from(e.target.files || []); e.target.value = '';
+    if (!files.length || !selected || !instanceId || !user) return;
+    const allowed = files.filter(file => file.size <= 25 * 1024 * 1024);
+    const rejected = files.length - allowed.length;
+    if (rejected) toast({ title: 'Alguns arquivos são muito grandes', description: rejected + ' arquivo(s) excedem o limite de 25 MB.', variant: 'destructive' });
+    if (!allowed.length) return;
+    setClipboardMediaType(mediaType === 'image' || mediaType === 'video' ? mediaType : 'document');
+    setClipboardFiles(prev => [...prev, ...allowed]);
   };
 
   // ── Gravação de áudio ───────────────────────────────────
@@ -2675,7 +2675,7 @@ const WhatsAppChat = () => {
                 </div>
               )}
               {/* Chat Message Canvas */}
-              <div ref={messagesViewportRef} className="flex-1 min-h-0 overflow-y-auto p-4 bg-slate-100/70 dark:bg-zinc-950/70 custom-scrollbar relative flex flex-col">
+              <div ref={messagesViewportRef} className="wa-chat-wallpaper flex-1 min-h-0 overflow-y-auto p-4 custom-scrollbar relative flex flex-col">
                 <div className="flex flex-col min-h-full space-y-3 max-w-5xl mx-auto pb-4 w-full">
                   <div className="flex-1 min-h-0" /> {/* Alinha no rodapé quando há poucas mensagens */}
                   {messages.filter(m => m.message_type !== 'reaction').map((m, messageIndex, visibleMessages) => {
@@ -2692,7 +2692,7 @@ const WhatsAppChat = () => {
                         ? 'Ontem'
                         : currentDate.toLocaleDateString('pt-BR', { day: '2-digit', month: 'long', year: 'numeric' });
                     const reactions = messages.filter(
-                      r => r.message_type === 'reaction' && !!r.reply_to && r.reply_to === m.wa_message_id
+                      r => r.message_type === 'reaction' && !!r.text && !!r.reply_to && r.reply_to === m.wa_message_id
                     );
                     const messageDate = new Date(m.timestamp || '');
                     const hasValidTimestamp = Number.isFinite(messageDate.getTime()) && messageDate.getTime() > 0;
@@ -2723,6 +2723,17 @@ const WhatsAppChat = () => {
                             )}
                             {pinnedMessageIds.includes(m.id) && <Pin size={12} className="text-primary" />}
                             {favoriteMessageIds.includes(m.id) && <Star size={12} className="text-amber-500 fill-amber-500" />}
+                            <Popover>
+                              <PopoverTrigger asChild>
+                                <button type="button" title="Reagir" aria-label="Reagir à mensagem" className="rounded-full p-1 opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100 hover:bg-black/5 dark:hover:bg-white/10"><Smile size={15} /></button>
+                              </PopoverTrigger>
+                              <PopoverContent align={m.from_me ? 'end' : 'start'} side="top" className="w-64 p-2">
+                                {EMOJI_GROUPS.map(g => <div key={g.label} className="mb-2 last:mb-0">
+                                  <p className="px-1 pb-1 text-[10px] font-semibold text-muted-foreground">{g.label}</p>
+                                  <div className="grid grid-cols-8 gap-0.5">{g.emojis.map(em => <button key={em} type="button" title={em} onClick={() => void handleReactToMessage(m, em)} className="rounded p-1 text-lg leading-none hover:bg-muted">{em}</button>)}</div>
+                                </div>)}
+                              </PopoverContent>
+                            </Popover>
                             <DropdownMenu>
                               <DropdownMenuTrigger asChild><button type="button" className="rounded p-1 opacity-60 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10" title="Ações da mensagem" aria-label="Ações da mensagem"><ChevronDown size={14} /></button></DropdownMenuTrigger>
                               <DropdownMenuContent align={m.from_me ? 'end' : 'start'} className="w-56">
@@ -3070,9 +3081,9 @@ const WhatsAppChat = () => {
               {/* Input Bar - Travada no rodapé */}
               <div className="p-3 border-t bg-card flex items-center gap-3 flex-shrink-0 relative z-[100] sticky bottom-0 border-b md:border-b-0 shadow-[0_-8px_30px_rgba(0,0,0,0.15)] pb-safe-bottom">
                 {/* hidden pickers */}
-                <input ref={fileInputRef} type="file" className="hidden" onChange={e => handleFilePicked(e, 'document')} />
-                <input ref={imageInputRef} type="file" accept="image/*" className="hidden" onChange={e => handleFilePicked(e, 'image')} />
-                <input ref={videoInputRef} type="file" accept="video/*" className="hidden" onChange={e => handleFilePicked(e, 'video')} />
+                <input ref={fileInputRef} type="file" multiple className="hidden" onChange={e => handleFilePicked(e, 'document')} />
+                <input ref={imageInputRef} type="file" accept="image/*" multiple className="hidden" onChange={e => handleFilePicked(e, 'image')} />
+                <input ref={videoInputRef} type="file" accept="video/*" multiple className="hidden" onChange={e => handleFilePicked(e, 'video')} />
                 <input ref={cameraInputRef} type="file" accept="image/*" capture="environment" className="hidden" onChange={e => handleFilePicked(e, 'image')} />
 
                 {recording ? (
@@ -3200,7 +3211,7 @@ const WhatsAppChat = () => {
             <div className="absolute inset-0 z-[150] bg-black/60 flex items-center justify-center p-4 md:p-10 backdrop-blur-sm">
               <div className="bg-card w-full max-w-lg rounded-xl shadow-2xl overflow-hidden flex flex-col border border-border">
                 <div className="p-4 border-b flex items-center justify-between bg-muted/20">
-                  <h3 className="font-semibold">Enviar {clipboardFiles.length} {clipboardFiles.length === 1 ? 'imagem' : 'imagens'}</h3>
+                  <h3 className="font-semibold">Enviar {clipboardFiles.length} {clipboardFiles.length === 1 ? 'arquivo' : 'arquivos'}</h3>
                   <Button variant="ghost" size="icon" onClick={() => setClipboardFiles([])} className="h-8 w-8">
                     <Trash2 size={16} />
                   </Button>
@@ -3208,11 +3219,7 @@ const WhatsAppChat = () => {
                 <div className="p-4 flex flex-wrap gap-2 justify-center max-h-[50vh] overflow-y-auto bg-slate-50/50 dark:bg-zinc-900/50">
                   {clipboardFiles.map((file, i) => (
                     <div key={i} className="relative group rounded-lg overflow-hidden border shadow-sm bg-background">
-                      <img 
-                        src={URL.createObjectURL(file)} 
-                        alt="Clipboard preview" 
-                        className="max-h-48 object-contain" 
-                      />
+                      {file.type.startsWith('image/') ? <img src={URL.createObjectURL(file)} alt={file.name} className="max-h-48 max-w-48 object-contain" /> : <div className="flex h-28 w-36 flex-col items-center justify-center gap-2 p-3 text-center"><FileText size={28} className="text-primary" /><span className="w-full truncate text-xs">{file.name}</span><span className="text-[10px] text-muted-foreground">{(file.size / 1024 / 1024).toFixed(2)} MB</span></div>}
                       <button 
                         onClick={() => setClipboardFiles(prev => prev.filter((_, idx) => idx !== i))}
                         className="absolute top-1 right-1 bg-red-500 text-white rounded-full p-1 opacity-0 group-hover:opacity-100 transition-opacity shadow"
