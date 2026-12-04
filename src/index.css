@@ -1092,3 +1092,22 @@ html.theme-transparent .dashboard-sales-content .stat-card:hover {
   background-color: hsl(var(--foreground) / 0.035) !important;
   box-shadow: none !important;
 }
+
+
+/* Papel de parede discreto do WhatsApp, inspirado no padrão de doodles da referência. */
+.wa-chat-wallpaper {
+  background-color: #eeeae2;
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180' viewBox='0 0 180 180'%3E%3Cg fill='none' stroke='%238c887f' stroke-opacity='.16' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 28h24a7 7 0 0 1 7 7v12a7 7 0 0 1-7 7H34l-8 7v-7h-6a7 7 0 0 1-7-7V35a7 7 0 0 1 7-7zM112 18c-8 0-14 6-14 14 0 12 14 22 14 22s14-10 14-22c0-8-6-14-14-14zM20 112l12-12 12 12-12 12zM112 104c-8 0-14 6-14 14s6 14 14 14 14-6 14-14-6-14-14-14zM145 42l8 8-8 8-8-8zM72 142c8-8 20-8 28 0M77 150h18M154 136a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM53 82l8-8 8 8-8 8z'/%3E%3C/g%3E%3C/svg%3E"),
+    linear-gradient(135deg, #f1eee8, #e9e5dc);
+  background-repeat: repeat, no-repeat;
+  background-size: 180px 180px, cover;
+}
+html.theme-dark .wa-chat-wallpaper {
+  background-color: #171b20;
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180' viewBox='0 0 180 180'%3E%3Cg fill='none' stroke='%23c5cbd2' stroke-opacity='.09' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 28h24a7 7 0 0 1 7 7v12a7 7 0 0 1-7 7H34l-8 7v-7h-6a7 7 0 0 1-7-7V35a7 7 0 0 1 7-7zM112 18c-8 0-14 6-14 14 0 12 14 22 14 22s14-10 14-22c0-8-6-14-14-14zM20 112l12-12 12 12-12 12zM112 104c-8 0-14 6-14 14s6 14 14 14 14-6 14-14-6-14-14-14zM145 42l8 8-8 8-8-8z'/%3E%3C/g%3E%3C/svg%3E"),
+    linear-gradient(135deg, #1c2228, #15191e);
+  background-repeat: repeat, no-repeat;
+  background-size: 180px 180px, cover;
+}

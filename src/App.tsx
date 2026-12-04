@@ -75,7 +75,17 @@ const EmailMarketing = lazyWithRetry(() => import("@/pages/EmailMarketing"));
 const CampanhasWhatsApp = lazyWithRetry(() => import("@/pages/CampanhasWhatsApp"));
 const AssinaPDFAdmin = lazyWithRetry(() => import("@/pages/AssinaPDFAdmin"));
 
-const queryClient = new QueryClient();
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      staleTime: 60_000,
+      gcTime: 10 * 60_000,
+      refetchOnWindowFocus: false,
+      refetchOnReconnect: true,
+      retry: 1,
+    },
+  },
+});
 
 const PageLoader = () => (
   <div className="min-h-[60vh] flex items-center justify-center">
