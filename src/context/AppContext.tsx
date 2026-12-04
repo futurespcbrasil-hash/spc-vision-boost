@@ -66,7 +66,11 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
   const [loading, setLoading] = useState(true);
 
   const fetchLeads = useCallback(async () => {
-    const { data } = await supabase.from('leads').select('*').order('created_at', { ascending: false });
+    const { data, error } = await supabase.from('leads').select('*').order('created_at', { ascending: false });
+    if (error) {
+      console.error('[CRM] Falha ao carregar leads:', error);
+      return;
+    }
     if (data) setLeads(data.map(dbToLead));
   }, []);
 
@@ -79,20 +83,27 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
     Promise.all([fetchLeads(), fetchSchedule()]).finally(() => setLoading(false));
   }, [fetchLeads, fetchSchedule]);
 
-  // Keep all open Kanban/Leads screens synchronized across profiles without a full-page reload.
+  // Keep every open CRM screen synchronized from the Realtime payload itself.
+  // Re-fetching the entire leads table for each update created avoidable PostgREST traffic.
   useEffect(() => {
-    let timer: number | undefined;
     const channel = supabase.channel('shared-crm-leads-sync')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'leads' }, () => {
-        if (timer) window.clearTimeout(timer);
-        timer = window.setTimeout(() => { void fetchLeads(); }, 180);
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'leads' }, payload => {
+        const incoming = dbToLead(payload.new as any);
+        setLeads(current => current.some(lead => lead.id === incoming.id)
+          ? current.map(lead => lead.id === incoming.id ? incoming : lead)
+          : [incoming, ...current]);
+      })
+      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'leads' }, payload => {
+        const incoming = dbToLead(payload.new as any);
+        setLeads(current => current.map(lead => lead.id === incoming.id ? incoming : lead));
+      })
+      .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'leads' }, payload => {
+        const deletedId = (payload.old as { id?: string })?.id;
+        if (deletedId) setLeads(current => current.filter(lead => lead.id !== deletedId));
       })
       .subscribe();
-    return () => {
-      if (timer) window.clearTimeout(timer);
-      supabase.removeChannel(channel);
-    };
-  }, [fetchLeads]);
+    return () => { supabase.removeChannel(channel); };
+  }, []);
 
   const moveLeadToStage = async (leadId: string, stage: KanbanStage): Promise<boolean> => {
     const previous = leads.find(lead => lead.id === leadId);
