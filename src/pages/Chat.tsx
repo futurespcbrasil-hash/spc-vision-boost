@@ -52,6 +52,38 @@ const Chat = () => {
   const restoredConversation = useRef(false);
   const activeDraftKey = useRef('');
 
+  // Persiste o rascunho no mesmo evento de digitação, sem depender do próximo
+  // ciclo de renderização do React (a aba pode ser suspensa pelo navegador).
+  const updateDraftText = (value: string) => {
+    setText(value);
+    const key = activeDraftKey.current;
+    if (!key) return;
+    try {
+      if (value) localStorage.setItem(key, value);
+      else localStorage.removeItem(key);
+    } catch (error) {
+      console.warn('[Chat] Não foi possível persistir o rascunho localmente:', error);
+    }
+  };
+
+  useEffect(() => {
+    const persistDraft = () => {
+      const key = activeDraftKey.current;
+      if (!key) return;
+      try {
+        if (text) localStorage.setItem(key, text);
+        else localStorage.removeItem(key);
+      } catch { /* o salvamento síncrono por tecla já é a primeira proteção */ }
+    };
+    window.addEventListener('pagehide', persistDraft);
+    document.addEventListener('visibilitychange', persistDraft);
+    return () => {
+      persistDraft();
+      window.removeEventListener('pagehide', persistDraft);
+      document.removeEventListener('visibilitychange', persistDraft);
+    };
+  }, [text]);
+
   // Load every registered teammate through a scoped RPC.
   // This avoids profile/role table RLS rules hiding coworkers from non-manager roles.
   useEffect(() => {
@@ -346,7 +378,7 @@ const Chat = () => {
                 <button type="button" onClick={() => fileInputRef.current?.click()} disabled={uploading} title="Enviar imagem, vídeo ou áudio" className="p-2 rounded-lg border border-border hover:bg-muted disabled:opacity-50"><Paperclip size={17} /></button>
                 <input
                   value={text}
-                  onChange={e => setText(e.target.value)}
+                  onChange={e => updateDraftText(e.target.value)}
                   onKeyDown={e => e.key === 'Enter' && !e.shiftKey && (e.preventDefault(), send())}
                   placeholder="Digite uma mensagem..."
                   className="flex-1 min-w-0 px-3 py-2 rounded-lg border border-border bg-background text-sm"
