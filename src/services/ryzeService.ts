@@ -43,6 +43,8 @@ export const waha = {
     invoke('check_number', { instance_id, number }),
   sendMedia: (instance_id: string, number: string, media_url: string, media_type: string, caption?: string, media_mime?: string, filename?: string) =>
     invoke('send_media', { instance_id, number, media_url, media_type, caption, media_mime, filename }),
+  sendReaction: (instance_id: string, message_id: string, reaction: string) =>
+    invoke('send_reaction', { instance_id, message_id, reaction }),
   getChats: (instance_id: string) => invoke('get_chats', { instance_id }),
   getMessages: (instance_id: string, wa_chat_id: string) =>
     invoke('get_messages', { instance_id, wa_chat_id }),
