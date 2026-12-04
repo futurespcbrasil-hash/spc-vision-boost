@@ -252,16 +252,8 @@ const CRMKanban = () => {
     navigate(`/whatsapp?phone=${encodeURIComponent(internationalNumber)}&compose=1`);
   };
 
-  useEffect(() => {
-    const channel = supabase.channel(`kanban-lead-assignment-live-${user?.id || 'anonymous'}`)
-      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'leads' }, (payload) => {
-        const before = payload.old as { assigned_to?: string | null };
-        const after = payload.new as { assigned_to?: string | null };
-        if (before.assigned_to !== after.assigned_to) void refreshLeads();
-      })
-      .subscribe();
-    return () => { supabase.removeChannel(channel); };
-  }, [user?.id, refreshLeads]);
+  // O AppContext já escuta todas as alterações em leads e atualiza este Kanban;
+  // não precisamos manter um segundo canal só para mudanças de responsável.
 
   useEffect(() => {
     // Aguarda a sessão autenticada: se a consulta rodar antes da restauração
