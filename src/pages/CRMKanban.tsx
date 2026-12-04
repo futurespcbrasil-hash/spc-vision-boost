@@ -27,6 +27,7 @@ const CRMKanban = () => {
   const { leads: allLeads, moveLeadToStage, updateLead, deleteLead, addLead, refreshLeads } = useAppState();
   // Protege a renderização contra registros incompletos vindos de cache/realtime.
   const [assigneeFilter, setAssigneeFilter] = useState('all');
+  const hasLeads = allLeads.length > 0;
   const leads = (Array.isArray(allLeads) ? allLeads : []).filter(l =>
     !!l && ((l as any).funnel || 'spc') === funnel &&
     (assigneeFilter === 'all' || (assigneeFilter === 'unassigned' ? !l.assignedTo : l.assignedTo === assigneeFilter))
@@ -181,7 +182,7 @@ const CRMKanban = () => {
       document.removeEventListener('visibilitychange', onVisible);
       supabase.removeChannel(channel);
     };
-  }, [authLoading, user?.id, allLeads.length > 0, refreshLeads]);
+  }, [authLoading, user?.id, hasLeads, refreshLeads]);
 
   const previousDraftFunnel = useRef(funnel);
   useEffect(() => {
