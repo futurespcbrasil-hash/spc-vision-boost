@@ -1,16 +1,17 @@
-// Proxy seguro para a BrasilAPI - consulta de CNPJ
-// Docs: https://brasilapi.com.br/docs#tag/CNPJ  -> GET /api/cnpj/v1/{cnpj}
+// Consulta de CNPJ: BrasilAPI como fonte principal e OpenCNPJ como fallback.
+// O fallback só é chamado quando a BrasilAPI falha, retorna 404 ou não fornece situação cadastral.
+// OpenCNPJ: https://kitana.opencnpj.com/cnpj/{cnpj} (API pública gratuita).
 import { corsHeaders } from 'npm:@supabase/supabase-js@2/cors'
 import { createClient } from 'npm:@supabase/supabase-js@2'
 
 const BASE = 'https://brasilapi.com.br/api/cnpj/v1/'
+const FALLBACK_BASE = 'https://kitana.opencnpj.com/cnpj/'
 const MAX_LOTE = 25
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+const onlyDigits = (v: unknown) => String(v ?? '').replace(/\\D/g, '')
 
-const onlyDigits = (v: unknown) => String(v ?? '').replace(/\D/g, '')
-
-function normalize(cnpj: string, data: any) {
+function normalize(cnpj: string, data: any, fonte = 'BrasilAPI') {
   const socios = Array.isArray(data?.qsa)
     ? data.qsa.map((s: any) => ({
         nome: s?.nome_socio ?? s?.nome ?? null,
@@ -37,35 +38,131 @@ function normalize(cnpj: string, data: any) {
     socios,
     cnae: data?.cnae_fiscal_descricao ?? null,
     porte: data?.porte ?? null,
+    fonte,
     status: 'encontrado' as const,
     erro: null as string | null,
   }
 }
 
-async function consultar(cnpj: string, tentativa = 0): Promise<any> {
+function normalizeOpenCNPJ(cnpj: string, payload: any) {
+  const data = payload?.data ?? payload
+  const estabelecimento = data?.estabelecimento ?? {}
+  const situacao =
+    data?.situacaoCadastral ??
+    data?.situacao_cadastral ??
+    estabelecimento?.situacao_cadastral ??
+    estabelecimento?.situacaoCadastral ??
+    null
+
+  if (payload?.success === false || !situacao) {
+    throw new Error(payload?.message || 'OpenCNPJ não retornou situação cadastral')
+  }
+
+  const cidade = estabelecimento?.cidade
+  const estado = estabelecimento?.estado
+  return {
+    cnpj,
+    razao_social: data?.razaoSocial ?? data?.razao_social ?? data?.nome ?? null,
+    nome_fantasia: estabelecimento?.nome_fantasia ?? data?.nomeFantasia ?? data?.nome_fantasia ?? null,
+    situacao,
+    data_situacao_cadastral:
+      data?.dataSituacaoCadastral ??
+      data?.data_situacao_cadastral ??
+      estabelecimento?.data_situacao_cadastral ??
+      null,
+    cep: onlyDigits(estabelecimento?.cep ?? data?.cep ?? '') || null,
+    logradouro: [estabelecimento?.tipo_logradouro, estabelecimento?.logradouro]
+      .filter(Boolean).join(' ') || data?.logradouro || null,
+    numero: estabelecimento?.numero ?? data?.numero ?? null,
+    complemento: estabelecimento?.complemento ?? data?.complemento ?? null,
+    bairro: estabelecimento?.bairro ?? data?.bairro ?? null,
+    cidade: cidade?.nome ?? data?.municipio ?? data?.cidade ?? null,
+    uf: estado?.sigla ?? data?.uf ?? null,
+    telefone: estabelecimento?.ddd1 && estabelecimento?.telefone1
+      ? String(estabelecimento.ddd1) + String(estabelecimento.telefone1)
+      : data?.telefone ?? null,
+    telefone_2: estabelecimento?.ddd2 && estabelecimento?.telefone2
+      ? String(estabelecimento.ddd2) + String(estabelecimento.telefone2)
+      : null,
+    email: estabelecimento?.email ?? data?.email ?? null,
+    socios: Array.isArray(data?.socios)
+      ? data.socios.map((s: any) => ({
+          nome: s?.nome ?? s?.nome_socio ?? null,
+          qualificacao: s?.qualificacao?.descricao ?? s?.qualificacao ?? null,
+          data_entrada: s?.data_entrada ?? null,
+        }))
+      : [],
+    cnae: estabelecimento?.atividade_principal?.descricao ?? data?.atividade_principal?.descricao ?? null,
+    porte: data?.porte?.descricao ?? data?.porte ?? null,
+    fonte: 'OpenCNPJ (fallback)',
+    status: 'encontrado' as const,
+    erro: null as string | null,
+  }
+}
+
+async function consultarOpenCNPJ(cnpj: string): Promise<any> {
+  const res = await fetch(FALLBACK_BASE + cnpj, {
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(10000),
+  })
+  if (!res.ok) throw new Error(`OpenCNPJ HTTP ${res.status}`)
+  return normalizeOpenCNPJ(cnpj, await res.json())
+}
+
+async function consultarBrasilAPI(cnpj: string, tentativa = 0): Promise<any> {
   try {
-    const res = await fetch(BASE + cnpj, { headers: { Accept: 'application/json' } })
+    const res = await fetch(BASE + cnpj, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(10000),
+    })
 
     if (res.status === 404) {
-      return { cnpj, status: 'nao_encontrado', erro: 'CNPJ não encontrado na base da Receita Federal' }
+      return { cnpj, status: 'nao_encontrado', erro: 'CNPJ não encontrado na base da BrasilAPI', fonte: 'BrasilAPI' }
     }
 
     if ((res.status === 429 || res.status >= 500) && tentativa < 3) {
       await sleep(1000 * Math.pow(2, tentativa))
-      return consultar(cnpj, tentativa + 1)
+      return consultarBrasilAPI(cnpj, tentativa + 1)
     }
 
     if (!res.ok) {
-      return { cnpj, status: 'erro', erro: `Falha na consulta (HTTP ${res.status})` }
+      return { cnpj, status: 'erro', erro: `Falha na consulta (HTTP ${res.status})`, fonte: 'BrasilAPI' }
     }
 
-    return normalize(cnpj, await res.json())
+    const result = normalize(cnpj, await res.json())
+    // Resposta HTTP 200 sem situação cadastral é considerada incompleta e aciona fallback.
+    if (!result.situacao) {
+      return { cnpj, status: 'erro', erro: 'BrasilAPI não retornou situação cadastral', fonte: 'BrasilAPI' }
+    }
+    return result
   } catch (e) {
     if (tentativa < 2) {
       await sleep(800 * (tentativa + 1))
-      return consultar(cnpj, tentativa + 1)
+      return consultarBrasilAPI(cnpj, tentativa + 1)
     }
-    return { cnpj, status: 'erro', erro: e instanceof Error ? e.message : 'Erro desconhecido' }
+    return {
+      cnpj,
+      status: 'erro',
+      erro: e instanceof Error ? e.message : 'Erro desconhecido',
+      fonte: 'BrasilAPI',
+    }
+  }
+}
+
+async function consultar(cnpj: string): Promise<any> {
+  const principal = await consultarBrasilAPI(cnpj)
+  // Não consulta a segunda fonte quando a primeira respondeu corretamente,
+  // inclusive quando a situação é BAIXADA, INAPTA ou SUSPENSA.
+  if (principal.status === 'encontrado') return principal
+
+  try {
+    return await consultarOpenCNPJ(cnpj)
+  } catch (e) {
+    return {
+      ...principal,
+      erro: `${principal.erro || 'Falha na BrasilAPI'}; fallback OpenCNPJ também falhou: ${e instanceof Error ? e.message : 'erro desconhecido'}`,
+      fonte: 'BrasilAPI + OpenCNPJ indisponíveis',
+    }
   }
 }
 
@@ -106,7 +203,7 @@ Deno.serve(async (req) => {
     const results: any[] = []
     for (const cnpj of cnpjs) {
       results.push(await consultar(cnpj))
-      await sleep(180) // respeita o rate limit da BrasilAPI
+      await sleep(180) // intervalo entre CNPJs da fonte principal
     }
 
     return json({ results })
