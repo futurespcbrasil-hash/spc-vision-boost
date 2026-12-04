@@ -28,7 +28,7 @@ const GestorDashboard = () => {
 
   useEffect(() => {
     const load = async () => {
-      const [leadsRes, eventsRes, profilesRes, rolesRes, indicationsRes, sectorsRes] = await Promise.all([
+      const [profilesRes, rolesRes, indicationsRes, sectorsRes] = await Promise.all([
         supabase.from('profiles').select('user_id,display_name,email'),
         supabase.from('user_roles').select('user_id, role'),
         supabase.from('atendimento_indicacoes').select('id, user_id, created_at'),
