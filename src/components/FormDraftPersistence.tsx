@@ -97,7 +97,6 @@ export default function FormDraftPersistence() {
         const saved = new Map((snapshot?.values || []).map(item => [item.key, item]));
         controlsFor(form).forEach((element, index) => {
           if (restored.has(element)) return;
-          restored.add(element);
           const item = saved.get(identity(element, index));
           if (!item) return;
           if (item.kind === 'checked' && element instanceof HTMLInputElement) {
@@ -106,6 +105,7 @@ export default function FormDraftPersistence() {
           } else if (item.kind === 'value' && !(element instanceof HTMLInputElement && ['checkbox', 'radio'].includes(element.type))) {
             setValue(element, item.value);
           }
+          restored.add(element);
         });
       };
       forms.forEach(restoreScope);
