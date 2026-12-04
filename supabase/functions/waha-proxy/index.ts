@@ -417,7 +417,7 @@ Deno.serve(async (req: Request) => {
         target.searchParams.delete("token");
         await callWaha(`/api/sessions/${encodeURIComponent(inst.provider_instance_name)}`, "PUT", { config: { webhooks: [{
           url: target.toString(),
-          events: ["message", "message.any", "message.ack", "state.change", "session.status"],
+          events: ["message", "message.any", "message.ack", "message.reaction", "state.change", "session.status"],
           customHeaders: [{ name: "X-WAHA-Webhook-Secret", value: hookSecret }],
         }] } });
         return json({ success: true });
