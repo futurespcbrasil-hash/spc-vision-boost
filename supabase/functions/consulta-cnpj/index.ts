@@ -9,7 +9,7 @@ const FALLBACK_BASE = 'https://kitana.opencnpj.com/cnpj/'
 const MAX_LOTE = 25
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
-const onlyDigits = (v: unknown) => String(v ?? '').replace(/\\D/g, '')
+const onlyDigits = (v: unknown) => String(v ?? '').replace(/\D/g, '')
 
 function normalize(cnpj: string, data: any, fonte = 'BrasilAPI') {
   const socios = Array.isArray(data?.qsa)
