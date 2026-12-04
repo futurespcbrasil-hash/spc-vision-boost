@@ -58,10 +58,10 @@ const AppSidebar = () => {
       if (active && !error) setWhatsappUnread((unreadChats || []).reduce((total: number, chat: { unread_count?: number }) => total + Number(chat.unread_count || 0), 0));
     };
     void refresh();
-    const interval = window.setInterval(() => { if (document.visibilityState === 'visible') void refresh(false); }, 120000);
+    const interval = window.setInterval(() => { if (document.visibilityState === 'visible') void refresh(); }, 120000);
     const channel = supabase.channel('sidebar-whatsapp-unread-' + user.id)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'whatsapp_chats' }, () => { void refresh(false); })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'whatsapp_instances', filter: 'owner_id=eq.' + user.id }, () => { void refresh(false); })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'whatsapp_chats' }, () => { void refresh(); })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'whatsapp_instances', filter: 'owner_id=eq.' + user.id }, () => { void refresh(); })
       .subscribe();
     return () => { active = false; window.clearInterval(interval); supabase.removeChannel(channel); };
   }, [user]);
