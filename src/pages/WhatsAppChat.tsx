@@ -297,6 +297,8 @@ const renderRichText = (text: string, onNumberClick?: (num: string) => void) => 
 const WhatsAppChat = () => {
   const [clipboardFiles, setClipboardFiles] = useState<File[]>([]);
   const [clipboardMediaType, setClipboardMediaType] = useState<'image' | 'video' | 'document'>('image');
+  const clipboardPreviewUrls = useMemo(() => clipboardFiles.map(file => URL.createObjectURL(file)), [clipboardFiles]);
+  useEffect(() => () => clipboardPreviewUrls.forEach(url => URL.revokeObjectURL(url)), [clipboardPreviewUrls]);
   const { user } = useAuth();
   const { toast } = useToast();
 
@@ -2736,7 +2738,7 @@ const WhatsAppChat = () => {
                             {favoriteMessageIds.includes(m.id) && <Star size={12} className="text-amber-500 fill-amber-500" />}
                             <Popover>
                               <PopoverTrigger asChild>
-                                <button type="button" title="Reagir" aria-label="Reagir à mensagem" className="rounded-full p-1 opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100 hover:bg-black/5 dark:hover:bg-white/10"><Smile size={15} /></button>
+                                <button type="button" title="Reagir" aria-label="Reagir à mensagem" className="rounded-full p-1 opacity-60 transition-opacity md:opacity-0 md:group-hover:opacity-100 focus:opacity-100 hover:bg-black/5 dark:hover:bg-white/10"><Smile size={15} /></button>
                               </PopoverTrigger>
                               <PopoverContent align={m.from_me ? 'end' : 'start'} side="top" className="w-64 p-2">
                                 {EMOJI_GROUPS.map(g => <div key={g.label} className="mb-2 last:mb-0">
@@ -3230,7 +3232,7 @@ const WhatsAppChat = () => {
                 <div className="p-4 flex flex-wrap gap-2 justify-center max-h-[50vh] overflow-y-auto bg-slate-50/50 dark:bg-zinc-900/50">
                   {clipboardFiles.map((file, i) => (
                     <div key={i} className="relative group rounded-lg overflow-hidden border shadow-sm bg-background">
-                      {file.type.startsWith('image/') ? <img src={URL.createObjectURL(file)} alt={file.name} className="max-h-48 max-w-48 object-contain" /> : <div className="flex h-28 w-36 flex-col items-center justify-center gap-2 p-3 text-center"><FileText size={28} className="text-primary" /><span className="w-full truncate text-xs">{file.name}</span><span className="text-[10px] text-muted-foreground">{(file.size / 1024 / 1024).toFixed(2)} MB</span></div>}
+                      {file.type.startsWith('image/') ? <img src={clipboardPreviewUrls[i]} alt={file.name} className="max-h-48 max-w-48 object-contain" /> : <div className="flex h-28 w-36 flex-col items-center justify-center gap-2 p-3 text-center"><FileText size={28} className="text-primary" /><span className="w-full truncate text-xs">{file.name}</span><span className="text-[10px] text-muted-foreground">{(file.size / 1024 / 1024).toFixed(2)} MB</span></div>}
                       <button 
                         onClick={() => setClipboardFiles(prev => prev.filter((_, idx) => idx !== i))}
                         className="absolute top-1 right-1 bg-red-500 text-white rounded-full p-1 opacity-0 group-hover:opacity-100 transition-opacity shadow"
