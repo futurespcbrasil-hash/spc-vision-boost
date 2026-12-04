@@ -916,6 +916,23 @@ Deno.serve(async (req: Request) => {
         const contacts = await callWaha(`/api/${encodeURIComponent(inst.provider_instance_name)}/contacts`);
         return json({ contacts });
       }
+      case "send_reaction": {
+        const messageDbId = typeof body.message_id === "string" ? body.message_id.trim() : "";
+        const reaction = typeof body.reaction === "string" ? body.reaction : "";
+        if (!messageDbId || (reaction && [...reaction].length > 8)) {
+          return json({ error: "Mensagem e emoji válido são obrigatórios." }, 400);
+        }
+        const inst = await getOwnedInstance({ messageDbId });
+        const { data: messageRow, error: messageError } = await db.from("whatsapp_messages")
+          .select("id,instance_id,wa_message_id,chat_id")
+          .eq("id", messageDbId).eq("instance_id", inst.id).maybeSingle();
+        if (messageError) throw messageError;
+        if (!messageRow?.wa_message_id) return json({ error: "Mensagem sem identificador remoto para reagir." }, 404);
+        const result = await callWaha("/api/reaction", "PUT", {
+          session: inst.provider_instance_name, messageId: messageRow.wa_message_id, reaction,
+        });
+        return json({ success: true, result });
+      }
       case "edit_message": {
         const inst = await getOwnedInstance({ chatDbId: typeof body.chat_id === "string" ? body.chat_id.trim() : "" });
         const chatDbId = typeof body.chat_id === "string" ? body.chat_id.trim() : "";
