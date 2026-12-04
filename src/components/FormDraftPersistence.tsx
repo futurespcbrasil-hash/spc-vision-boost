@@ -22,7 +22,7 @@ const eligible = (element: Element): element is HTMLInputElement | HTMLTextAreaE
 const fieldIdentity = (element: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement, index: number) => {
   const explicit = element.getAttribute('data-draft-key') || element.name || element.id ||
     element.getAttribute('aria-label') || element.getAttribute('placeholder');
-  return explicit ? `${element.tagName.toLowerCase()}:${explicit}` : `${element.tagName.toLowerCase()}:index-${index}`;
+  return explicit ? `${element.tagName.toLowerCase()}:${explicit}#${index}` : `${element.tagName.toLowerCase()}:index-${index}`;
 };
 
 const formIdentity = (form: HTMLFormElement | null, forms: HTMLFormElement[]) => {
