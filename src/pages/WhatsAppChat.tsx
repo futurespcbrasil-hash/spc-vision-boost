@@ -1574,7 +1574,7 @@ const WhatsAppChat = () => {
 
   // ── Emoji ───────────────────────────────────────────────
   const insertEmoji = (emoji: string) => {
-    setText(prev => prev + emoji);
+    updateDraftText(text + emoji);
     setTimeout(() => inputRef.current?.focus(), 0);
   };
 
