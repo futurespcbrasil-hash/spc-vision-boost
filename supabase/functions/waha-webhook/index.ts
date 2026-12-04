@@ -77,7 +77,7 @@ Deno.serve(async (req: Request) => {
   let event: any;
   try { event = await req.json(); } catch { return json({ error: "Invalid JSON" }, 400); }
   const eventName = str(event?.event);
-  if (!["message", "message.any", "message.ack", "message.ack.group", "message.revoked", "message.revoke", "message.deleted", "message.delete", "state.change", "session.status"].includes(eventName)) {
+  if (!["message", "message.any", "message.ack", "message.ack.group", "message.revoked", "message.revoke", "message.deleted", "message.delete", "message.reaction", "state.change", "session.status"].includes(eventName)) {
     return json({ accepted: true, ignored: true });
   }
 
@@ -139,6 +139,30 @@ Deno.serve(async (req: Request) => {
     return json({ accepted: true, updated: true, status: nextStatus });
   }
 
+  if (eventName === "message.reaction") {
+    const reaction = payload?.reaction || {};
+    const targetMessageId = str(reaction.messageId || reaction.message_id);
+    const reactionText = str(reaction.text);
+    if (!targetMessageId) return json({ accepted: true, ignored: true, reason: "missing target message id" });
+    const { data: target, error: targetError } = await db.from("whatsapp_messages")
+      .select("id,chat_id").eq("instance_id", instance.id).eq("wa_message_id", targetMessageId).maybeSingle();
+    if (targetError) return databaseFailure("reaction_target_lookup", targetError, "Reaction target lookup failed");
+    if (!target) return json({ accepted: true, notFound: true });
+    const reactionId = str(payload?.id?._serialized || payload?.id || payload?.key?.id);
+    const reactionRow = {
+      chat_id: target.chat_id, instance_id: instance.id, wa_message_id: reactionId || null,
+      from_me: payload?.fromMe === true || payload?.from_me === true,
+      sender: str(payload?.participant || payload?.from || payload?.sender) || null,
+      message_type: "reaction", text: reactionText, reply_to: targetMessageId,
+      timestamp: timestamp(payload?.timestamp ?? payload?.t ?? payload?._data?.t),
+      status: "received", raw: payload,
+    };
+    const { error: reactionError } = await db.from("whatsapp_messages").upsert(
+      reactionRow, reactionId ? { onConflict: "instance_id,wa_message_id" } : undefined
+    );
+    if (reactionError) return databaseFailure("reaction_upsert", reactionError, "Failed to save message reaction");
+    return json({ accepted: true, reaction: true });
+  }
   // Exclusões/revogações no telefone são refletidas no CRM em tempo real via Realtime.
   if (["message.revoked", "message.revoke", "message.deleted", "message.delete"].includes(eventName)) {
     const revokeId = str(payload?.revokedMessageId?._serialized || payload?.revokedMessageId ||
