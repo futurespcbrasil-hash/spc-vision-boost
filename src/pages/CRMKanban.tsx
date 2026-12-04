@@ -77,6 +77,8 @@ const CRMKanban = () => {
   const [selectedStageKeys, setSelectedStageKeys] = useState<string[] | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const [, setDayVersion] = useState(0);
+  const allLeadsRef = useRef(allLeads);
+  useEffect(() => { allLeadsRef.current = allLeads; }, [allLeads]);
 
   // Atualiza o contador e a borda dos cards à meia-noite mesmo se o Kanban
   // permanecer aberto no navegador durante vários dias.
@@ -97,7 +99,7 @@ const CRMKanban = () => {
   // Mantém o Kanban sincronizado com a última atividade registrada nas conversas WhatsApp.
   // A consulta usa o histórico já persistido no CRM e só atualiza leads com correspondência única.
   useEffect(() => {
-    if (authLoading || !user?.id || !Array.isArray(allLeads) || allLeads.length === 0) return;
+    if (authLoading || !user?.id || !Array.isArray(allLeadsRef.current) || allLeadsRef.current.length === 0) return;
     let cancelled = false;
     let running = false;
     const normalizePhone = (value: string) => {
@@ -112,12 +114,13 @@ const CRMKanban = () => {
       try {
         const { data: chats, error } = await (supabase as any).from('whatsapp_chats')
           .select('lead_id,contact_number,last_message_at')
+          .is('lead_id', null)
           .not('last_message_at', 'is', null);
         if (error) throw error;
         if (cancelled) return;
         const latestByLead = new Map<string, string>();
         const leadsByPhone = new Map<string, Lead[]>();
-        for (const lead of allLeads as Lead[]) {
+        for (const lead of allLeadsRef.current as Lead[]) {
           for (const phone of [normalizePhone(lead.phone || ''), normalizePhone(lead.whatsapp || '')].filter(Boolean)) {
             const bucket = leadsByPhone.get(phone) || [];
             if (!bucket.some(item => item.id === lead.id)) bucket.push(lead);
@@ -139,7 +142,7 @@ const CRMKanban = () => {
         }
         let changed = false;
         for (const [leadId, timestamp] of latestByLead) {
-          const lead = (allLeads as Lead[]).find(item => item.id === leadId);
+          const lead = (allLeadsRef.current as Lead[]).find(item => item.id === leadId);
           if (!lead) continue;
           const current = lead.lastInteractionAt ? new Date(lead.lastInteractionAt).getTime() : 0;
           const next = new Date(timestamp).getTime();
@@ -157,19 +160,28 @@ const CRMKanban = () => {
       }
     };
     void syncConversationInteractions();
-    const interval = window.setInterval(() => { void syncConversationInteractions(); }, 30000);
+    // Mensagens vinculadas já atualizam o lead pelo trigger do banco. Este fallback
+    // atende apenas conversas antigas sem lead_id e não precisa rodar a cada 30s.
+    const interval = window.setInterval(() => { void syncConversationInteractions(); }, 180000);
+    let realtimeTimer: number | undefined;
+    const scheduleSync = () => {
+      if (realtimeTimer) window.clearTimeout(realtimeTimer);
+      realtimeTimer = window.setTimeout(() => { void syncConversationInteractions(); }, 1500);
+    };
     const onVisible = () => { if (document.visibilityState === 'visible') void syncConversationInteractions(); };
     document.addEventListener('visibilitychange', onVisible);
     const channel = supabase.channel('kanban-whatsapp-interactions')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'whatsapp_chats' }, () => { void syncConversationInteractions(); })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'whatsapp_chats' }, scheduleSync)
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'leads' }, scheduleSync)
       .subscribe();
     return () => {
       cancelled = true;
       window.clearInterval(interval);
+      if (realtimeTimer) window.clearTimeout(realtimeTimer);
       document.removeEventListener('visibilitychange', onVisible);
       supabase.removeChannel(channel);
     };
-  }, [authLoading, user?.id, allLeads, refreshLeads]);
+  }, [authLoading, user?.id, allLeads.length > 0, refreshLeads]);
 
   const previousDraftFunnel = useRef(funnel);
   useEffect(() => {
