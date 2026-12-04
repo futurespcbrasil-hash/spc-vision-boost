@@ -68,7 +68,7 @@ export default function FormDraftPersistence() {
 
     const getControls = (form: HTMLFormElement | null) => {
       const scope: ParentNode = form || document;
-      return Array.from(scope.querySelectorAll('input, textarea, select')).filter(eligible);
+      return Array.from(scope.querySelectorAll('input, textarea, select')).filter((element): element is HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement => eligible(element) && (form !== null || !element.closest('form')));
     };
 
     const persistForm = (form: HTMLFormElement | null) => {
