@@ -12,6 +12,7 @@ import { ThemePreferenceProvider } from "@/components/ThemePreferenceProvider";
 import ErrorBoundary from "@/components/ErrorBoundary";
 import Auth from "@/pages/Auth";
 import PWAInstallPrompt from "@/components/PWAInstallPrompt";
+import FormDraftPersistence from "@/components/FormDraftPersistence";
 
 // Tenta carregar um módulo novamente sem reiniciar o CRM inteiro.
 // Uma falha de chunk não deve descartar o estado das outras telas nem provocar reloads em cascata.
@@ -118,6 +119,7 @@ const ProtectedRoutes = () => {
     <ThemePreferenceProvider>
     <AppProvider>
       <SectorsProvider>
+        <FormDraftPersistence />
         <ErrorBoundary>
           <Suspense fallback={<PageLoader />}>
           <Routes>
