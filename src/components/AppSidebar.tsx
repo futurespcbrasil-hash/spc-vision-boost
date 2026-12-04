@@ -44,7 +44,7 @@ const AppSidebar = () => {
   useEffect(() => {
     if (!user) { setWhatsappUnread(0); return; }
     let active = true;
-    const refresh = async (syncProvider = false) => {
+    const refresh = async () => {
       const { data: ownedInstances, error: instanceError } = await (supabase as any).from('whatsapp_instances').select('id').eq('owner_id', user.id);
       if (instanceError || !active) return;
       const ids = (ownedInstances || []).map((item: { id: string }) => item.id);
@@ -57,14 +57,14 @@ const AppSidebar = () => {
         .neq('wa_chat_id', 'status@broadcast').not('wa_chat_id', 'like', '%@newsletter').not('wa_chat_id', 'like', '%@broadcast');
       if (active && !error) setWhatsappUnread((unreadChats || []).reduce((total: number, chat: { unread_count?: number }) => total + Number(chat.unread_count || 0), 0));
     };
-    void refresh(false);
+    void refresh();
     const interval = window.setInterval(() => { if (document.visibilityState === 'visible') void refresh(false); }, 120000);
     const channel = supabase.channel('sidebar-whatsapp-unread-' + user.id)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'whatsapp_chats' }, () => { void refresh(false); })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'whatsapp_instances', filter: 'owner_id=eq.' + user.id }, () => { void refresh(false); })
       .subscribe();
     return () => { active = false; window.clearInterval(interval); supabase.removeChannel(channel); };
-  }, [user, location.pathname]);
+  }, [user]);
 
   useEffect(() => {
     if (location.pathname.startsWith('/whatsapp')) void markWhatsAppUnreadAsRead();
