@@ -1318,7 +1318,8 @@ const WhatsAppChat = () => {
         const url = message.media_url || '';
         return message.raw?.crm_media_too_large !== true &&
           (/localhost:3000\/api\/files\//i.test(url) || /\/storage\/v1\/object\/sign\/chat-media\//i.test(url)) &&
-          !previousById.get(message.id)?.media_url?.match(/^https?:\/\//i);
+          (!previousById.get(message.id)?.media_url ||
+            /localhost:3000\/api\/files\//i.test(previousById.get(message.id)?.media_url || ''));
       }).slice(0, 20);
       void (async () => {
         for (const message of pendingMedia) {
