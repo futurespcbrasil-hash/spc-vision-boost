@@ -1232,44 +1232,20 @@ const WhatsAppChat = () => {
     // Repara links históricos localhost da WAHA: arquiva no bucket privado e gera URL temporária.
     const sourceMessages = ((data as Message[]) || []).filter(message => message.text !== '[crm_deleted]');
     const previousById = new Map(messagesRef.current.map(message => [message.id, message]));
-    // Limita a quatro recuperações simultâneas: abrir um histórico com muitas mídias
-    // não deve disparar dezenas de downloads/URLs assinadas ao mesmo tempo.
-    const resolvedItems: Message[] = new Array(sourceMessages.length);
-    let nextMediaIndex = 0;
-    const resolveWorker = async () => {
-      while (nextMediaIndex < sourceMessages.length) {
-        const index = nextMediaIndex++;
-        const message = sourceMessages[index];
-        const url = message.media_url || '';
-        const previous = previousById.get(message.id);
-        if (message.raw?.crm_media_too_large === true) {
-          resolvedItems[index] = { ...message, media_url: null };
-          continue;
-        }
-        const needsResolution = /localhost:3000\/api\/files\//i.test(url) || /\/storage\/v1\/object\/sign\/chat-media\//i.test(url);
-        if (!url || !needsResolution) { resolvedItems[index] = message; continue; }
-        // Evita refazer a requisição em cada polling se esta mídia já foi resolvida nesta sessão.
-        // Reutiliza a URL já carregada em vez de renová-la em cada polling.
-        // Se expirar, o onError da mídia faz a renovação sob demanda.
-        const previousIsLocalSource = previous?.media_url
-          ? /localhost:3000\/api\/files\//i.test(previous.media_url)
-          : true;
-        if (previous?.media_url && !previousIsLocalSource) {
-          resolvedItems[index] = { ...message, media_url: previous.media_url };
-          continue;
-        }
-        if (!selected?.instance_id) { resolvedItems[index] = message; continue; }
-        try {
-          const result = await waha.resolveMedia(selected.instance_id, message.id);
-          resolvedItems[index] = typeof result?.url === 'string' && result.url ? { ...message, media_url: result.url } : message;
-        } catch (error) {
-          console.warn('Não foi possível recuperar mídia histórica do WhatsApp', message.id, error);
-          resolvedItems[index] = message;
-        }
+    // Primeiro renderiza o histórico vindo do Supabase sem esperar a recuperação
+    // de anexos. A resolução de mídia acontece em segundo plano para não atrasar
+    // mensagens de texto quando WAHA/Storage estiverem lentos.
+    const resolvedItems: Message[] = sourceMessages.map(message => {
+      const previous = previousById.get(message.id);
+      const url = message.media_url || '';
+      const isLocal = /localhost:3000\/api\/files\//i.test(url);
+      const isSigned = /\/storage\/v1\/object\/sign\/chat-media\//i.test(url);
+      if (message.raw?.crm_media_too_large === true) return { ...message, media_url: null };
+      if ((isLocal || isSigned) && previous?.media_url && !/localhost:3000\/api\/files\//i.test(previous.media_url)) {
+        return { ...message, media_url: previous.media_url };
       }
-    };
-    await Promise.all(Array.from({ length: Math.min(4, sourceMessages.length) }, () => resolveWorker()));
-    if (loadSequence !== messageLoadSequenceRef.current || messagesChatIdRef.current !== chatId) return;
+      return message;
+    });
     const list = resolvedItems.sort((a, b) => {
       const at = Date.parse(a.timestamp || '');
       const bt = Date.parse(b.timestamp || '');
@@ -1334,6 +1310,32 @@ const WhatsAppChat = () => {
         });
         return dropConfirmedTemps(deduplicateMessages([...merged, ...lateMessages]), current);
       });
+    }
+    // Recupera anexos depois que o histórico já foi renderizado.
+    // Assim uma mídia lenta/não disponível nunca bloqueia o restante do chat.
+    if (selected?.instance_id) {
+      const pendingMedia = sourceMessages.filter(message => {
+        const url = message.media_url || '';
+        return message.raw?.crm_media_too_large !== true &&
+          (/localhost:3000\/api\/files\//i.test(url) || /\/storage\/v1\/object\/sign\/chat-media\//i.test(url)) &&
+          !previousById.get(message.id)?.media_url?.match(/^https?:\/\//i);
+      }).slice(0, 20);
+      void (async () => {
+        for (const message of pendingMedia) {
+          if (loadSequence !== messageLoadSequenceRef.current || messagesChatIdRef.current !== chatId) return;
+          try {
+            const result = await waha.resolveMedia(selected.instance_id, message.id);
+            if (typeof result?.url !== 'string' || !result.url) continue;
+            if (loadSequence !== messageLoadSequenceRef.current || messagesChatIdRef.current !== chatId) return;
+            const updated = messagesRef.current.map(item => item.id === message.id ? { ...item, media_url: result.url } : item);
+            messagesRef.current = updated;
+            setMessages(current => current.map(item => item.id === message.id ? { ...item, media_url: result.url } : item));
+            messagesCacheRef.current.set(`${user?.id || 'anonymous'}:${instanceId}:${chatId}`, updated);
+          } catch (error) {
+            console.warn('[WhatsApp] Falha ao recuperar anexo em segundo plano:', message.id, error);
+          }
+        }
+      })();
     }
     // Na carga inicial vai para a última mensagem; no polling só acompanha se novas mensagens chegaram
     // e o usuário já estava próximo do final. Ao ler mensagens antigas, preserva a posição.
@@ -1483,17 +1485,26 @@ const WhatsAppChat = () => {
             message.id !== deleted.id && (!deleted.wa_message_id || message.wa_message_id !== deleted.wa_message_id)
           ));
         })
-      .subscribe();
+      .subscribe((status) => {
+        if (status === 'SUBSCRIBED') {
+          // Faz uma leitura imediata após a assinatura para fechar a janela de corrida
+          // entre a consulta inicial e a conexão Realtime.
+          void loadMessages(chatId, true);
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+          console.warn('[WhatsApp] Canal Realtime de mensagens desconectado:', status, chatId);
+        }
+      });
 
     if (selected.unread_count > 0 && peeking !== chatId) {
       supabase.from('whatsapp_chats').update({ unread_count: 0 }).eq('id', chatId).then(() => {
         setChats(prev => prev.map(c => c.id === chatId ? { ...c, unread_count: 0 } : c));
       });
     }
-    // Realtime é o caminho rápido; a consulta de fallback roda menos e só com a aba visível.
+    // Realtime é o caminho principal. Consulta curta de segurança cobre eventos perdidos
+    // durante reconexões temporárias do navegador/rede.
     const poll = window.setInterval(() => {
       if (document.visibilityState === 'visible') void loadMessages(chatId, true);
-    }, 300000);
+    }, 30000);
     let lastVisibleSync = Date.now();
     const refreshMessagesWhenVisible = () => {
       if (document.visibilityState !== 'visible' || cancelled || Date.now() - lastVisibleSync < 300000) return;
