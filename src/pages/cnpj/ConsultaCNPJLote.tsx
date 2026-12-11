@@ -142,6 +142,7 @@ const ConsultaCNPJLote = () => {
           numero: r.numero ?? null, complemento: r.complemento ?? null, bairro: r.bairro ?? null,
           cidade: r.cidade ?? null, uf: r.uf ?? null, telefone: r.telefone ?? null,
           telefone_2: r.telefone_2 ?? null, email: r.email ?? null,
+          porte: r.porte ?? null, cnae: r.cnae ?? null,
           capital_social: r.capital_social ?? null, data_abertura: r.data_abertura ?? null,
           opcao_simples: r.opcao_simples ?? null, opcao_mei: r.opcao_mei ?? null,
           cnae_codigo: r.cnae_codigo ?? null, faturamento_estimado: r.faturamento_estimado ?? null,
