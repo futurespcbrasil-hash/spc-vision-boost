@@ -1809,6 +1809,13 @@ export type Database = {
         }
         Returns: boolean
       },
+      move_lead_to_stage: {
+        Args: {
+          p_lead_id: string
+          p_stage: string
+        }
+        Returns: boolean
+      },
       link_future_remote_device: {
         Args: {
           p_request_id: string
