@@ -71,7 +71,14 @@ export interface CNPJResultado {
   email?: string | null;
   socios?: Socio[];
   cnae?: string | null;
+  cnae_codigo?: string | null;
   porte?: string | null;
+  capital_social?: number | string | null;
+  data_abertura?: string | null;
+  opcao_simples?: boolean | null;
+  opcao_mei?: boolean | null;
+  faturamento_estimado?: number | null;
+  faixa_faturamento?: string | null;
   status: 'pendente' | 'processando' | 'encontrado' | 'nao_encontrado' | 'erro';
   erro?: string | null;
 }
