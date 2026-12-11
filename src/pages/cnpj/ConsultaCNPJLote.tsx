@@ -29,7 +29,7 @@ interface Lote {
 }
 
 const detectarColunaTelefone = (keys: string[], segundo = false): string | null => {
-  const norm = (k: string) => k.toLowerCase().normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').replace(/[^a-z0-9]/g, '');
+  const norm = (k: string) => k.toLowerCase().replace(/[^a-z0-9]/g, '');
   const aliases = segundo
     ? ['telefone2', 'telefone02', 'tel2', 'fone2', 'celular2', 'whatsapp2', 'phone2']
     : ['telefone', 'tel', 'fone', 'celular', 'whatsapp', 'phone', 'mobile', 'contato'];
