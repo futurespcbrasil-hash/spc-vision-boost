@@ -28,6 +28,19 @@ interface Lote {
   created_at: string;
 }
 
+const detectarColunaTelefone = (keys: string[], segundo = false): string | null => {
+  const norm = (k: string) => k.toLowerCase().normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').replace(/[^a-z0-9]/g, '');
+  const aliases = segundo
+    ? ['telefone2', 'telefone02', 'tel2', 'fone2', 'celular2', 'whatsapp2', 'phone2']
+    : ['telefone', 'tel', 'fone', 'celular', 'whatsapp', 'phone', 'mobile', 'contato'];
+  return keys.find((k) => aliases.includes(norm(k)))
+    ?? keys.find((k) => {
+      const n = norm(k);
+      return segundo ? /(telefone|tel|fone|celular|whatsapp|phone)0?2/.test(n)
+        : /(telefone|tel|fone|celular|whatsapp|phone)/.test(n) && !/(2|02)$/.test(n);
+    }) ?? null;
+};
+
 const detectarColunaCNPJ = (rows: Record<string, any>[]): string | null => {
   if (!rows.length) return null;
   const keys = Object.keys(rows[0]);
@@ -47,6 +60,7 @@ const detectarColunaCNPJ = (rows: Record<string, any>[]): string | null => {
 const ConsultaCNPJLote = () => {
   const [fileName, setFileName] = useState('');
   const [cnpjs, setCnpjs] = useState<string[]>([]);
+  const [telefonesImportados, setTelefonesImportados] = useState<Record<string, { telefone: string; telefone_2: string }>>({});
   const [results, setResults] = useState<CNPJResultado[]>([]);
   const [running, setRunning] = useState(false);
   const [loteId, setLoteId] = useState<string | null>(null);
@@ -74,12 +88,25 @@ const ConsultaCNPJLote = () => {
       const buf = await file.arrayBuffer();
       const wb = XLSX.read(buf, { type: 'array' });
       const sheet = wb.Sheets[wb.SheetNames[0]];
-      const rows = XLSX.utils.sheet_to_json<Record<string, any>>(sheet, { defval: '' });
+      const rows = XLSX.utils.sheet_to_json<Record<string, any>>(sheet, { defval: '', raw: false });
       const col = detectarColunaCNPJ(rows);
       if (!col) {
         toast.error('Não foi possível identificar uma coluna de CNPJ. Envie um arquivo com a coluna "CNPJ".');
         return;
       }
+      const keys = Object.keys(rows[0] ?? {});
+      const colTelefone = detectarColunaTelefone(keys);
+      const colTelefone2 = detectarColunaTelefone(keys, true);
+      const contatos: Record<string, { telefone: string; telefone_2: string }> = {};
+      rows.forEach((row) => {
+        const cnpj = onlyDigits(row[col]);
+        if (cnpj.length !== 14) return;
+        const anterior = contatos[cnpj] ?? { telefone: '', telefone_2: '' };
+        contatos[cnpj] = {
+          telefone: anterior.telefone || (colTelefone ? String(row[colTelefone] ?? '').trim() : ''),
+          telefone_2: anterior.telefone_2 || (colTelefone2 ? String(row[colTelefone2] ?? '').trim() : ''),
+        };
+      });
       const lista = [...new Set(rows.map((r) => onlyDigits(r[col])).filter((c) => c.length === 14))];
       if (!lista.length) {
         toast.error('Nenhum CNPJ válido encontrado no arquivo.');
@@ -87,6 +114,7 @@ const ConsultaCNPJLote = () => {
       }
       setFileName(file.name);
       setCnpjs(lista);
+      setTelefonesImportados(contatos);
       setResults([]);
       setLoteId(null);
       setPage(1);
@@ -131,11 +159,20 @@ const ConsultaCNPJLote = () => {
         lote = bloco.map((c) => ({ cnpj: c, status: 'erro' as const, erro: e?.message || 'Falha na requisição' }));
       }
 
-      acumulado.push(...lote);
+      // Preserva os telefones fornecidos na planilha; só completa com a consulta pública quando a célula veio vazia.
+      const loteComTelefones = lote.map((r) => {
+        const importado = telefonesImportados[r.cnpj];
+        return {
+          ...r,
+          telefone: importado?.telefone || r.telefone || '',
+          telefone_2: importado?.telefone_2 || r.telefone_2 || '',
+        };
+      });
+      acumulado.push(...loteComTelefones);
       setResults([...acumulado]);
 
       await supabase.from('cnpj_consultas').insert(
-        lote.map((r) => ({
+        loteComTelefones.map((r) => ({
           user_id: uid, lote_id: currentLote, cnpj: r.cnpj,
           razao_social: r.razao_social ?? null, nome_fantasia: r.nome_fantasia ?? null,
           situacao: r.situacao ?? null, cep: r.cep ?? null, logradouro: r.logradouro ?? null,
