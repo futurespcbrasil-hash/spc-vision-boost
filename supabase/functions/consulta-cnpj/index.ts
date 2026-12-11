@@ -19,6 +19,17 @@ const normalizeInputCnpj = (value: unknown): string | null => {
   return digits.padStart(14, '0')
 }
 
+function opcaoAtiva(value: any): boolean | null {
+  if (typeof value === 'boolean') return value
+  if (value == null) return null
+  if (typeof value === 'object') {
+    if (typeof value.optante === 'boolean') return value.optante
+    if (typeof value.opcao === 'boolean') return value.opcao
+    if (value.data_opcao || value.dataOpcao) return !(value.data_exclusao || value.dataExclusao)
+  }
+  return null
+}
+
 function normalize(cnpj: string, data: any, fonte = 'BrasilAPI') {
   const socios = Array.isArray(data?.qsa)
     ? data.qsa.map((s: any) => ({
@@ -49,8 +60,8 @@ function normalize(cnpj: string, data: any, fonte = 'BrasilAPI') {
     porte: data?.porte ?? null,
     capital_social: data?.capital_social ?? null,
     data_abertura: data?.data_inicio_atividade ?? null,
-    opcao_simples: data?.opcao_pelo_simples ?? null,
-    opcao_mei: data?.opcao_pelo_mei ?? null,
+    opcao_simples: opcaoAtiva(data?.opcao_pelo_simples),
+    opcao_mei: opcaoAtiva(data?.opcao_pelo_mei),
     faturamento_estimado: null,
     faixa_faturamento: null,
     fonte,
@@ -112,8 +123,8 @@ function normalizeOpenCNPJ(cnpj: string, payload: any) {
     porte: data?.porte?.descricao ?? data?.porte ?? null,
     capital_social: data?.capitalSocial ?? data?.capital_social ?? null,
     data_abertura: estabelecimento?.data_inicio_atividade ?? data?.dataAbertura ?? data?.data_abertura ?? null,
-    opcao_simples: data?.simples?.optante ?? data?.opcao_pelo_simples ?? null,
-    opcao_mei: data?.mei?.optante ?? data?.opcao_pelo_mei ?? null,
+    opcao_simples: opcaoAtiva(data?.simples ?? data?.opcao_pelo_simples),
+    opcao_mei: opcaoAtiva(data?.mei ?? data?.opcao_pelo_mei),
     faturamento_estimado: null,
     faixa_faturamento: null,
     fonte: 'OpenCNPJ (fallback)',
