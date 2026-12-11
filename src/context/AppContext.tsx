@@ -110,8 +110,26 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
     if (!previous) return false;
     setLeads(current => current.map(lead => lead.id === leadId ? { ...lead, status: stage } : lead));
     try {
-      const { error } = await supabase.from('leads').update({ status: stage }).eq('id', leadId);
+      const { data: moved, error } = await supabase.rpc('move_lead_to_stage', {
+        p_lead_id: leadId,
+        p_stage: stage,
+      });
       if (error) throw error;
+      if (moved !== true) {
+        const { data: current, error: readError } = await supabase
+          .from('leads')
+          .select('status')
+          .eq('id', leadId)
+          .maybeSingle();
+        if (readError) throw readError;
+        if (current) {
+          setLeads(items => items.map(item => item.id === leadId
+            ? { ...item, status: current.status as KanbanStage }
+            : item));
+        }
+        toast.error('O lead não foi movido. Verifique se ele ainda existe e tente novamente.');
+        return false;
+      }
       return true;
     } catch (error) {
       console.error('[CRM] Falha ao mover lead:', error);
