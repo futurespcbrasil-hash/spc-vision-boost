@@ -220,7 +220,7 @@ const CRMKanban = () => {
   };
   const closeAddLead = () => { setShowAddLead(false); clearAddLeadDraft(); };
 
-  // Apenas gestores/administrador ou o responsável atual podem mover/editar o lead. Leads sem responsável não ficam editáveis para toda a equipe.
+  // Edição dos dados permanece restrita; a movimentação entre etapas é compartilhada com toda a equipe.
   const canEditLead = (lead: Lead) => isOwner || isGestor || (!!user?.id && lead.userId === user.id);
 
   // Resolve a preferência de cor pelo ID e, como compatibilidade, pelo nome
@@ -603,12 +603,8 @@ const CRMKanban = () => {
   const handleDragOver = (e: React.DragEvent, stage: KanbanStage) => { e.preventDefault(); setDragOverStage(stage); };
   const handleDrop = (stage: KanbanStage) => {
     if (draggedLead) {
-      const lead = allLeads.find(item => item.id === draggedLead);
-      if (lead && !canEditLead(lead)) {
-        toast({ title: 'Apenas visualização', description: 'Você pode visualizar leads de todos os perfis, mas só pode mover leads conforme suas permissões.', variant: 'destructive' });
-      } else {
-        moveLeadToStage(draggedLead, stage);
-      }
+      // Qualquer usuário autenticado pode mover leads compartilhados entre etapas.
+      void moveLeadToStage(draggedLead, stage);
     }
     setDraggedLead(null); setDragOverStage(null);
   };
@@ -632,11 +628,8 @@ const CRMKanban = () => {
   };
 
   const handleCardStatusChange = (lead: Lead, newStatus: string) => {
-    if (!canEditLead(lead)) {
-      toast({ title: 'Apenas visualização', description: 'Gestores não editam leads de vendedores.', variant: 'destructive' });
-      return;
-    }
-    moveLeadToStage(lead.id, newStatus as KanbanStage);
+    // O seletor de etapa segue a mesma regra do arrastar e soltar.
+    void moveLeadToStage(lead.id, newStatus as KanbanStage);
   };
 
   const handleCardObsChange = (lead: Lead, obs: string) => {
