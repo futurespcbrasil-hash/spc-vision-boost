@@ -11,6 +11,23 @@ const json = (body: unknown, status = 200) =>
 const cleanWebhookSecret = (value: string | null | undefined) =>
   (value || "").split(/\r?\n/)[0].replace(/\s+Copiar chave.*$/i, "").trim();
 
+// Whitelist de campos de instância que podem sair do servidor. token_instance
+// (credencial) e qr_code (quem tem o QR vincula o próprio aparelho) nunca são
+// devolvidos em listagens/respostas; o QR só vai na resposta direta do connect.
+const publicInstance = (row: any) => row ? {
+  id: row.id, name: row.name, status: row.status, phone: row.phone ?? null,
+  owner_id: row.owner_id, provider: row.provider ?? null,
+  ryze_instance_id: row.ryze_instance_id ?? null,
+  last_status_at: row.last_status_at ?? null,
+  created_at: row.created_at ?? null, updated_at: row.updated_at ?? null,
+} : row;
+
+const WAHA_WEBHOOK_EVENTS = [
+  "message", "message.any", "message.ack", "message.ack.group",
+  "message.reaction", "message.revoked", "message.edited",
+  "state.change", "session.status",
+];
+
 // Normalize WAHA session states to the status values consumed by the CRM.
 const normalizeStatus = (value: string): string => {
   const status = String(value || "").trim().toUpperCase();
@@ -116,8 +133,31 @@ Deno.serve(async (req: Request) => {
     }
   };
 
+  // Webhook nasce configurado com a sessão: não depende do front registrar
+  // depois do polling do QR (fechar a aba antes disso perdia todas as mensagens).
+  const buildWebhookConfig = () => {
+    const hookUrl = Deno.env.get("WAHA_WEBHOOK_URL");
+    const hookSecret = cleanWebhookSecret(Deno.env.get("WAHA_WEBHOOK_SECRET"));
+    if (!hookUrl || !hookSecret) {
+      console.warn("[WAHA] WAHA_WEBHOOK_URL/WAHA_WEBHOOK_SECRET ausentes: sessão criada sem webhook.");
+      return [];
+    }
+    const target = new URL(hookUrl);
+    target.searchParams.delete("token");
+    return [{
+      url: target.toString(),
+      events: WAHA_WEBHOOK_EVENTS,
+      customHeaders: [{ name: "X-WAHA-Webhook-Secret", value: hookSecret }],
+    }];
+  };
+  const ensureWebhook = async (providerInstanceName: string) => {
+    const webhooks = buildWebhookConfig();
+    if (!webhooks.length) return;
+    await callWaha(`/api/sessions/${encodeURIComponent(providerInstanceName)}`, "PUT", { config: { webhooks } });
+  };
+
   const getOwnedInstance = async (access?: {
-    chatDbId?: string; waChatId?: string; recipient?: string; messageDbId?: string; allowAnyAssigned?: boolean; allowInstanceGroupRead?: boolean;
+    chatDbId?: string; waChatId?: string; recipient?: string; messageDbId?: string; allowAnyAssigned?: boolean; allowMigration?: boolean;
   }) => {
     if (!instanceId) throw new Error("instance_id é obrigatório.");
     const { data: owned, error: ownerError } = await db.from("whatsapp_instances")
@@ -125,9 +165,14 @@ Deno.serve(async (req: Request) => {
     if (ownerError) throw ownerError;
     if (owned) {
       if (owned.provider === "waha" && owned.provider_instance_name) return owned;
+      // Migração Ryze->WAHA só em ação explícita de conectar. Leituras (status,
+      // listagens) e envios não criam sessão nem sobrescrevem o provider.
+      if (!access?.allowMigration) {
+        throw new Error("Esta instância ainda não está conectada via WAHA. Use a ação de conectar para migrar e vincular o número.");
+      }
       const safeName = String(owned.name || "whatsapp").toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24) || "whatsapp";
       const newSession = "u" + user.id.replaceAll("-", "").slice(0, 8) + "-" + safeName + "-" + crypto.randomUUID().slice(0, 6);
-      await callWaha("/api/sessions", "POST", { name: newSession, start: false, config: { webhooks: [] } });
+      await callWaha("/api/sessions", "POST", { name: newSession, start: false, config: { webhooks: buildWebhookConfig() } });
       const { data: migrated, error: migrationError } = await db.from("whatsapp_instances")
         .update({ provider: "waha", provider_instance_name: newSession, status: "created", qr_code: null })
         .eq("id", owned.id).eq("owner_id", user.id).select("*").single();
@@ -143,21 +188,6 @@ Deno.serve(async (req: Request) => {
     if (sharedError) throw sharedError;
     if (!sharedInstance || sharedInstance.provider !== "waha" || !sharedInstance.provider_instance_name) {
       throw new Error("Instância não encontrada ou sem permissão.");
-    }
-    // Agents can read group history only when they already have access to this
-    // WhatsApp instance through an assigned conversation. This does not grant
-    // access to private conversations or permission to send to the group.
-    if (access.allowInstanceGroupRead && access.waChatId?.endsWith("@g.us")) {
-      const { data: group, error: groupError } = await db.from("whatsapp_chats")
-        .select("id").eq("instance_id", instanceId).eq("wa_chat_id", access.waChatId)
-        .eq("is_group", true).maybeSingle();
-      if (groupError) throw groupError;
-      if (group) {
-        const { data: visibleChats, error: visibleError } = await db.from("whatsapp_chats")
-          .select("id").eq("instance_id", instanceId).eq("assigned_to", user.id).limit(1);
-        if (visibleError) throw visibleError;
-        if (visibleChats?.length) return sharedInstance;
-      }
     }
     let requestedChatId = access.chatDbId || "";
     if (access.messageDbId) {
@@ -206,7 +236,7 @@ Deno.serve(async (req: Request) => {
     return chatId;
   };
 
-  const persistOutbound = async (inst: any, chatId: string, text: string, messageType: string, result: any, recipient: string, replyTo?: string, media?: { url: string; mime: string; filename: string; storagePath?: string }) => {
+  const persistOutbound = async (inst: any, chatId: string, text: string, messageType: string, result: any, recipient: string, replyTo?: string, media?: { url: string; mime: string; filename: string; storagePath?: string }, clientMessageId?: string) => {
     const now = new Date().toISOString();
     let digits = collapseRepeatedPhoneDigits(String(recipient || chatId));
     let { data: existing } = await db.from("whatsapp_chats")
@@ -246,25 +276,50 @@ Deno.serve(async (req: Request) => {
       chatIdDb = inserted.id;
     }
     const rawId = result?.id?._serialized || result?.id || result?.messageId || result?.key?.id || null;
+    let messageDbId: string | null = null;
     if (chatIdDb) {
       let duplicate: any = null;
       if (typeof rawId === "string" && rawId) {
-        const { data } = await db.from("whatsapp_messages").select("id").eq("instance_id", inst.id).eq("wa_message_id", rawId).maybeSingle();
+        const { data } = await db.from("whatsapp_messages").select("id,sent_by").eq("instance_id", inst.id).eq("wa_message_id", rawId).maybeSingle();
         duplicate = data;
       }
-      if (!duplicate) {
-        const { error } = await db.from("whatsapp_messages").insert({
+      if (duplicate) {
+        messageDbId = duplicate.id;
+        // Webhook pode ter gravado antes sem autoria; quem enviou pelo CRM é o usuário atual.
+        if (!duplicate.sent_by) await db.from("whatsapp_messages").update({ sent_by: user.id }).eq("id", duplicate.id);
+      } else {
+        const { data: insertedMessage, error } = await db.from("whatsapp_messages").insert({
           chat_id: chatIdDb, instance_id: inst.id, wa_message_id: typeof rawId === "string" ? rawId : null,
           from_me: true, sender: "me", message_type: messageType, text: text || null,
           media_url: media?.url || null, media_mime: media?.mime || null, media_filename: media?.filename || null,
           status: "sent", timestamp: now,
-          raw: { ...(result && typeof result === "object" ? result : {}), ...(media?.storagePath ? { crm_media_storage_path: media.storagePath } : {}) },
-          sent_by: inst.owner_id, reply_to: replyTo || null,
-        });
+          raw: { ...(result && typeof result === "object" ? result : {}),
+            ...(media?.storagePath ? { crm_media_storage_path: media.storagePath } : {}),
+            ...(clientMessageId ? { crm_client_message_id: clientMessageId } : {}),
+            // Sem ID remoto a bolha fica marcada para reconciliação, nunca órfã silenciosa.
+            ...(typeof rawId === "string" && rawId ? {} : { crm_pending_reconciliation: true }) },
+          sent_by: user.id, reply_to: replyTo || null,
+        }).select("id").single();
         if (error) throw new Error("Mensagem enviada, mas falhou gravar o histórico no CRM: " + error.message);
+        messageDbId = insertedMessage?.id || null;
       }
     }
+    return messageDbId;
   };
+
+  // Dedupe de envio: repetição com o mesmo client_message_id devolve a mensagem
+  // já gravada sem reenviar à WAHA (duplo clique/retry não duplicam no WhatsApp).
+  const findByClientMessageId = async (inst: any, clientMessageId: string) => {
+    if (!clientMessageId) return null;
+    const { data, error } = await db.from("whatsapp_messages")
+      .select("id,wa_message_id,chat_id,status")
+      .eq("instance_id", inst.id).eq("raw->>crm_client_message_id", clientMessageId)
+      .order("timestamp", { ascending: false }).limit(1).maybeSingle();
+    if (error) throw error;
+    return data;
+  };
+  const clientMessageIdFromBody = () =>
+    typeof body.client_message_id === "string" ? body.client_message_id.trim().slice(0, 128) : "";
 
   const updateLeadInteractionForNumber = async (inst: any, numberValue: string, chatId: string, messageText: string) => {
     const chatLookup = await db.from("whatsapp_chats").select("contact_number,contact_name")
@@ -330,13 +385,13 @@ Deno.serve(async (req: Request) => {
       case "sync_instances": {
         const { data, error } = await db.from("whatsapp_instances").select("*").eq("owner_id", user.id).order("created_at", { ascending: false });
         if (error) throw error;
-        return json({ instances: data || [] });
+        return json({ instances: (data || []).map(publicInstance) });
       }
       case "create_instance": {
         const name = String(body.name || "").trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 28);
         if (!name) return json({ error: "Informe um nome válido para a instância." }, 400);
         const session = `u${user.id.replaceAll("-", "").slice(0, 8)}-${name}-${crypto.randomUUID().slice(0, 6)}`;
-        await callWaha("/api/sessions", "POST", { name: session, start: false, config: { webhooks: [] } });
+        await callWaha("/api/sessions", "POST", { name: session, start: false, config: { webhooks: buildWebhookConfig() } });
         const { data, error } = await db.from("whatsapp_instances").insert({
           owner_id: user.id, name: String(body.name).trim(), provider: "waha",
           provider_instance_name: session, ryze_instance_id: session, status: "created",
@@ -345,10 +400,14 @@ Deno.serve(async (req: Request) => {
           await callWaha(`/api/sessions/${encodeURIComponent(session)}`, "DELETE").catch(() => null);
           throw error;
         }
-        return json({ instance: data });
+        return json({ instance: publicInstance(data) });
       }
       case "connect": {
-        const inst = await getOwnedInstance();
+        const inst = await getOwnedInstance({ allowMigration: true });
+        // Sessão pode não existir numa VPS nova: webhook é (re)registrado após o
+        // start abaixo; falha aqui não pode impedir a conexão/QR.
+        await ensureWebhook(inst.provider_instance_name).catch((e) =>
+          console.warn("[WAHA] webhook ainda não registrado no connect:", e instanceof Error ? e.message.slice(0, 180) : "erro"));
         const session = encodeURIComponent(inst.provider_instance_name);
         let status = await callWaha(`/api/sessions/${session}`).catch(() => null);
         if (!status || ["STOPPED", "FAILED"].includes(String(status.status))) {
@@ -380,9 +439,11 @@ Deno.serve(async (req: Request) => {
             qrValue = qrData?.data || qrData?.value || qrData?.qr || null;
           }
         }
+        await ensureWebhook(inst.provider_instance_name).catch((e) =>
+          console.warn("[WAHA] falha ao registrar webhook após start:", e instanceof Error ? e.message.slice(0, 180) : "erro"));
         const normalized = normalizeStatus(String(status?.status || "STARTING"));
-        await db.from("whatsapp_instances").update({ status: normalized, qr_code: qrValue }).eq("id", inst.id).eq("owner_id", user.id);
-        return json({ status: normalized, qr: qrValue, raw: status, already_connected: normalized === "connected", instance: inst });
+        await db.from("whatsapp_instances").update({ status: normalized, qr_code: null }).eq("id", inst.id).eq("owner_id", user.id);
+        return json({ status: normalized, qr: qrValue, raw: status, already_connected: normalized === "connected", instance: publicInstance(inst) });
       }
       case "status": {
         const inst = await getOwnedInstance();
@@ -390,7 +451,7 @@ Deno.serve(async (req: Request) => {
         const status = await callWaha(`/api/sessions/${session}`);
         const normalized = normalizeStatus(String(status?.status || "unknown"));
         const phone = status?.me?.id?.split("@")[0] || status?.me?.id || inst.phone || null;
-        await db.from("whatsapp_instances").update({ status: normalized, phone, qr_code: normalized === "connected" ? null : inst.qr_code, last_status_at: new Date().toISOString() }).eq("id", inst.id).eq("owner_id", user.id);
+        await db.from("whatsapp_instances").update({ status: normalized, phone, qr_code: null, last_status_at: new Date().toISOString() }).eq("id", inst.id).eq("owner_id", user.id);
         return json({ status: normalized, phone, raw: status });
       }
       case "disconnect": {
@@ -410,16 +471,8 @@ Deno.serve(async (req: Request) => {
       }
       case "register_webhook": {
         const inst = await getOwnedInstance();
-        const hookUrl = Deno.env.get("WAHA_WEBHOOK_URL");
-        const hookSecret = cleanWebhookSecret(Deno.env.get("WAHA_WEBHOOK_SECRET"));
-        if (!hookUrl || !hookSecret) return json({ error: "Defina WAHA_WEBHOOK_URL e WAHA_WEBHOOK_SECRET nos secrets do Supabase." }, 503);
-        const target = new URL(hookUrl);
-        target.searchParams.delete("token");
-        await callWaha(`/api/sessions/${encodeURIComponent(inst.provider_instance_name)}`, "PUT", { config: { webhooks: [{
-          url: target.toString(),
-          events: ["message", "message.any", "message.ack", "message.reaction", "state.change", "session.status"],
-          customHeaders: [{ name: "X-WAHA-Webhook-Secret", value: hookSecret }],
-        }] } });
+        if (!buildWebhookConfig().length) return json({ error: "Defina WAHA_WEBHOOK_URL e WAHA_WEBHOOK_SECRET nos secrets do Supabase." }, 503);
+        await ensureWebhook(inst.provider_instance_name);
         return json({ success: true });
       }
       case "check_number": {
@@ -439,18 +492,24 @@ Deno.serve(async (req: Request) => {
       case "send_text": {
         const inst = await getOwnedInstance({ recipient: number });
         if (!number || typeof body.text !== "string" || !body.text.trim()) return json({ error: "Número e texto são obrigatórios." }, 400);
+        const clientMessageId = clientMessageIdFromBody();
+        const alreadySent = await findByClientMessageId(inst, clientMessageId);
+        if (alreadySent) return json({ success: true, duplicate: true, id: alreadySent.wa_message_id, message_id: alreadySent.id, client_message_id: clientMessageId });
         const chatId = await resolveChatId(inst.provider_instance_name, number);
         const replyTo = typeof body.reply_to === "string" && body.reply_to.trim() ? body.reply_to.trim() : undefined;
         const payload: Record<string, unknown> = { session: inst.provider_instance_name, chatId, text: body.text };
         if (replyTo) payload.reply_to = replyTo;
         const result = await callWaha("/api/sendText", "POST", payload);
-        await persistOutbound(inst, chatId, String(body.text).trim(), "text", result, number, replyTo);
+        const sentMessageDbId = await persistOutbound(inst, chatId, String(body.text).trim(), "text", result, number, replyTo, undefined, clientMessageId || undefined);
         const leadInteractionUpdated = await updateLeadInteractionForNumber(inst, number, chatId, String(body.text));
-        return json({ ...result, lead_interaction_updated: leadInteractionUpdated });
+        return json({ ...result, message_id: sentMessageDbId, client_message_id: clientMessageId || undefined, lead_interaction_updated: leadInteractionUpdated });
       }
       case "send_media": {
         const inst = await getOwnedInstance({ recipient: number });
         if (!number || typeof body.media_url !== "string" || !body.media_url) return json({ error: "Número e URL da mídia são obrigatórios." }, 400);
+        const clientMessageId = clientMessageIdFromBody();
+        const alreadySentMedia = await findByClientMessageId(inst, clientMessageId);
+        if (alreadySentMedia) return json({ success: true, duplicate: true, id: alreadySentMedia.wa_message_id, message_id: alreadySentMedia.id, client_message_id: clientMessageId });
         const chatId = await resolveChatId(inst.provider_instance_name, number);
         const mediaType = String(body.media_type || "document").toLowerCase();
         const mimetype = typeof body.media_mime === "string" ? body.media_mime : "application/octet-stream";
@@ -558,10 +617,10 @@ Deno.serve(async (req: Request) => {
             if (candidate.startsWith(`${user.id}/`) && !candidate.includes("..")) storagePath = candidate;
           }
         } catch { /* URL externa: não associar caminho de armazenamento */ }
-        await persistOutbound(inst, chatId, typeof body.caption === "string" ? body.caption : "", mediaType, result, number, undefined, {
+        const sentMediaDbId = await persistOutbound(inst, chatId, typeof body.caption === "string" ? body.caption : "", mediaType, result, number, undefined, {
           url: body.media_url, mime: actualMime, filename, storagePath,
-        });
-        return json({ ...result, media_type: mediaType });
+        }, clientMessageId || undefined);
+        return json({ ...result, message_id: sentMediaDbId, client_message_id: clientMessageId || undefined, media_type: mediaType });
       }
       case "resolve_media": {
         const messageId = typeof body.message_id === "string" ? body.message_id : "";
@@ -569,10 +628,13 @@ Deno.serve(async (req: Request) => {
         const inst = await getOwnedInstance({ messageDbId: messageId });
         if (!messageId) return json({ error: "message_id é obrigatório." }, 400);
         const { data: message, error: messageError } = await db.from("whatsapp_messages")
-          .select("id,instance_id,media_url,media_mime,media_filename,raw,message_type")
+          .select("id,instance_id,media_url,media_mime,media_filename,raw,message_type,text,status")
           .eq("id", messageId).eq("instance_id", inst.id).maybeSingle();
         if (messageError) throw messageError;
         if (!message || !message.media_url) return json({ error: "Mensagem ou mídia não encontrada." }, 404);
+        if (message.text === "[crm_deleted]" || message.status === "deleted") {
+          return json({ error: "Esta mensagem foi apagada e a mídia não está mais disponível." }, 410);
+        }
         const raw = message.raw && typeof message.raw === "object" && !Array.isArray(message.raw) ? message.raw as Record<string, unknown> : {};
         if (raw.crm_media_too_large === true) {
           return json({ error: "A mídia excede o limite de 50 MB para recuperação. O histórico foi preservado, mas este arquivo não pode ser carregado no CRM." }, 413);
@@ -606,8 +668,29 @@ Deno.serve(async (req: Request) => {
           if (safePath[1] !== inst.provider_instance_name) return json({ error: "A mídia não pertence à instância WhatsApp desta conversa." }, 403);
           const remote = await fetch(`${wahaUrl}${relative}`, { headers: { "X-Api-Key": wahaKey }, signal: AbortSignal.timeout(60_000) });
           if (!remote.ok) return json({ error: `A WAHA não conseguiu recuperar a mídia (HTTP ${remote.status}).` }, 502);
-          const blob = await remote.blob();
-          if (blob.size > 50 * 1024 * 1024) return json({ error: "A mídia excede o limite de 50 MB para recuperação." }, 413);
+          // Limite aplicado durante o streaming, sem bufferizar o arquivo inteiro antes.
+          const declaredMediaSize = Number(remote.headers.get("content-length") || 0);
+          if (Number.isFinite(declaredMediaSize) && declaredMediaSize > 50 * 1024 * 1024) {
+            await remote.body?.cancel().catch(() => null);
+            return json({ error: "A mídia excede o limite de 50 MB para recuperação." }, 413);
+          }
+          const mediaReader = remote.body?.getReader();
+          if (!mediaReader) return json({ error: "A WAHA retornou mídia vazia." }, 502);
+          const mediaChunks: Uint8Array[] = [];
+          let mediaBytes = 0;
+          try {
+            while (true) {
+              const { done, value } = await mediaReader.read();
+              if (done) break;
+              mediaBytes += value.byteLength;
+              if (mediaBytes > 50 * 1024 * 1024) {
+                await mediaReader.cancel().catch(() => null);
+                return json({ error: "A mídia excede o limite de 50 MB para recuperação." }, 413);
+              }
+              mediaChunks.push(value);
+            }
+          } finally { mediaReader.releaseLock(); }
+          const blob = new Blob(mediaChunks, { type: remote.headers.get("content-type") || "" });
           const originalName = (message.media_filename || safePath[2]).replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 160) || safePath[2];
           storagePath = `archive/${inst.id}/${message.id}-${originalName}`;
           const { error: uploadError } = await db.storage.from("chat-media").upload(storagePath, blob, {
@@ -861,6 +944,8 @@ Deno.serve(async (req: Request) => {
                 return savedNameIsUseful ? savedName : (contactName || savedName);
               })(),
               unread_count: hasNewInboundMessage ? record.unread_count : Number(existing.unread_count || 0),
+              // Reconexão/sync nunca desarquiva conversa arquivada no CRM.
+              archived: Boolean(existing.archived),
             };
             const identityChanged = !!existing.wa_chat_id && existing.wa_chat_id !== updatedRecord.wa_chat_id;
             const fieldsChanged = identityChanged ||
@@ -892,11 +977,19 @@ Deno.serve(async (req: Request) => {
             bulkRecords.push(record);
           }
         }
-        if (bulkRecords.length) {
-          const { error } = await db.from("whatsapp_chats")
-            .upsert(bulkRecords, { onConflict: "instance_id,wa_chat_id" });
-          if (error) throw error;
-          synced += bulkRecords.length;
+        // Leitura truncada (teto de 2.000): sem enxergar o estado local completo,
+        // não sobrescrever em massa nem criar duplicados; só migração de alias acima.
+        const localStateTruncated = (existingRows || []).length >= 2000;
+        if (bulkRecords.length && !localStateTruncated) {
+          for (let offset = 0; offset < bulkRecords.length; offset += 200) {
+            const chunk = bulkRecords.slice(offset, offset + 200);
+            const { error } = await db.from("whatsapp_chats")
+              .upsert(chunk, { onConflict: "instance_id,wa_chat_id" });
+            if (error) throw error;
+            synced += chunk.length;
+          }
+        } else if (bulkRecords.length) {
+          console.warn("[waha-proxy] sync de conversas truncado; escrita em massa ignorada para preservar estado local.");
         }
         return json({ chats: chatsToSync, synced });
       }
@@ -970,21 +1063,21 @@ Deno.serve(async (req: Request) => {
       }
       case "get_messages": {
         const waChatId = typeof body.wa_chat_id === "string" ? body.wa_chat_id : "";
-        const inst = await getOwnedInstance({ waChatId, allowInstanceGroupRead: true });
+        const inst = await getOwnedInstance({ waChatId });
         if (!waChatId) return json({ error: "wa_chat_id é obrigatório." }, 400);
         const rawMessages = await callWaha(`/api/${encodeURIComponent(inst.provider_instance_name)}/chats/${encodeURIComponent(waChatId)}/messages?limit=100`);
         const messages = Array.isArray(rawMessages) ? rawMessages : Array.isArray(rawMessages?.messages) ? rawMessages.messages : [];
         const isLidChat = waChatId.endsWith("@lid");
         const number = isLidChat ? "" : waChatId.split("@")[0].replace(/\D/g, "");
         const { data: existingChat, error: exactChatError } = await db.from("whatsapp_chats")
-          .select("id,wa_chat_id,contact_number,contact_name").eq("instance_id", inst.id).eq("wa_chat_id", waChatId).maybeSingle();
+          .select("id,wa_chat_id,contact_number,contact_name,last_message_at").eq("instance_id", inst.id).eq("wa_chat_id", waChatId).maybeSingle();
         if (exactChatError) throw exactChatError;
         let chat: any = existingChat;
         // If the UI still has a stale @c.us JID, reuse the existing phone/LID row rather
         // than creating a second conversation after WAHA resolves that phone to @lid.
         if (!chat && number.length >= 10 && !waChatId.endsWith("@g.us")) {
           const { data: phoneCandidates, error: phoneLookupError } = await db.from("whatsapp_chats")
-            .select("id,wa_chat_id,contact_number,contact_name").eq("instance_id", inst.id)
+            .select("id,wa_chat_id,contact_number,contact_name,last_message_at").eq("instance_id", inst.id)
             .eq("is_group", false).limit(500);
           if (phoneLookupError) throw phoneLookupError;
           const targetPhone = normalizeWhatsAppPhone(number);
@@ -1053,7 +1146,7 @@ Deno.serve(async (req: Request) => {
         const existingByRemoteId = new Map<string, any>();
         if (remoteMessageIds.size > 0) {
           const { data: existingMessages, error: existingMessagesError } = await db.from("whatsapp_messages")
-            .select("id,chat_id,wa_message_id,text,timestamp,status,from_me")
+            .select("id,chat_id,wa_message_id,text,timestamp,status,from_me,sent_by")
             .eq("instance_id", inst.id).in("wa_message_id", [...remoteMessageIds]);
           if (existingMessagesError) throw existingMessagesError;
           for (const row of existingMessages || []) {
@@ -1170,7 +1263,7 @@ Deno.serve(async (req: Request) => {
             status: fromMe ? mergeWhatsAppAckStatus(existingMessage?.status, normalizeWhatsAppAck(msg?.ack, msg?.ackName)) : "received",
             timestamp,
             raw: msg,
-            sent_by: fromMe ? inst.owner_id : null,
+            sent_by: fromMe ? (existingMessage?.sent_by ?? null) : null,
           });
         }
 
@@ -1191,22 +1284,11 @@ Deno.serve(async (req: Request) => {
           synced = messageRecords.length;
         }
 
-        // Reconcilia exclusões somente quando todos os IDs e horários remotos são confiáveis.
+        // NUNCA deletar mensagem local por ausência na lista remota: a janela é
+        // truncada (limit=100), IDs podem vir em formato diferente e reações não
+        // aparecem como mensagens. Exclusão só via revogação explícita (webhook
+        // message.revoked / tombstone), nunca por ausência.
         if (remoteMessagesComplete && remoteTimestamps.length > 0) {
-          const oldestRemote = remoteTimestamps.reduce((a, b) => a < b ? a : b);
-          const { data: localWindow, error: localWindowError } = await db.from("whatsapp_messages")
-            .select("id,wa_message_id,timestamp,text")
-            .eq("chat_id", chat.id)
-            .gte("timestamp", oldestRemote);
-          if (localWindowError) throw localWindowError;
-          const staleIds = (localWindow || [])
-            .filter((row: any) => row.wa_message_id && row.text !== "[crm_deleted]" && !remoteMessageIds.has(String(row.wa_message_id)))
-            .map((row: any) => row.id);
-          if (staleIds.length > 0) {
-            const { error: deleteError } = await db.from("whatsapp_messages").delete().in("id", staleIds);
-            if (deleteError) throw deleteError;
-          }
-
           const newestRemote = remoteEntries
             .filter(entry => !deletedRemoteIds.has(entry.id) && entry.sentAt)
             .filter(entry => {
@@ -1214,7 +1296,8 @@ Deno.serve(async (req: Request) => {
               return !groupJid || groupJid === waChatId || waChatId.endsWith("@g.us");
             })
             .sort((a, b) => Date.parse(b.sentAt || "") - Date.parse(a.sentAt || ""))[0];
-          if (newestRemote?.sentAt) {
+          const existingPreviewAt = chat.last_message_at ? Date.parse(chat.last_message_at) : 0;
+          if (newestRemote?.sentAt && Date.parse(newestRemote.sentAt) >= existingPreviewAt) {
             const last = newestRemote.msg?.lastMessage || newestRemote.msg;
             const latestText = String(last?.body || last?.text || "");
             const latestType = String(last?.type || "").toLowerCase();

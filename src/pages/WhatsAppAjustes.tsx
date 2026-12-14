@@ -15,9 +15,13 @@ import { supabase } from '@/integrations/supabase/client';
 import { waha } from '@/services/ryzeService';
 import { useAuth } from '@/hooks/useAuth';
 import { useToast } from '@/hooks/use-toast';
+import { DEFAULT_MODULES_BY_ROLE } from '@/lib/userModules';
 
 /* ─── Types ─── */
-interface Instance { id: string; name: string; status: string; phone: string | null; qr_code: string | null; ryze_instance_id: string | null; }
+interface Instance { id: string; name: string; status: string; phone: string | null; ryze_instance_id: string | null; owner_id: string | null; }
+// QR só em memória durante a vinculação; nunca da listagem nem para terceiro.
+interface QrSession { instance: Instance; qr: string | null; expired: boolean; }
+const isQrImage = (qr: string | null) => !!qr && qr.startsWith('data:image/');
 interface UserRow { id: string; user_id: string; display_name: string; email: string; role: string; allowed_sectors: string[]; }
 interface SectorRow { id: string; key: string; label: string; color: string; position: number; }
 
@@ -56,7 +60,8 @@ const WhatsAppAjustes = () => {
   const [instLoading, setInstLoading] = useState(false);
   const [newName, setNewName] = useState('');
   const [creating, setCreating] = useState(false);
-  const [qrOpen, setQrOpen] = useState<Instance | null>(null);
+  const [qrOpen, setQrOpen] = useState<QrSession | null>(null);
+  const [unverified, setUnverified] = useState<Set<string>>(new Set());
   const qrPollRef = useRef<number | null>(null);
   const stopQrPoll = () => {
     if (qrPollRef.current !== null) { window.clearInterval(qrPollRef.current); qrPollRef.current = null; }
@@ -85,14 +90,16 @@ const WhatsAppAjustes = () => {
     const [r, l, inst] = await Promise.all([
       supabase.from('whatsapp_quick_replies').select('*').order('shortcut'),
       supabase.from('whatsapp_labels').select('*').order('name'),
-      // Colunas explícitas: token_instance é credencial e nunca vai ao navegador.
+      // Colunas explícitas: token e QR são credenciais de pareamento.
       supabase.from('whatsapp_instances')
-        .select('id, name, status, phone, qr_code, ryze_instance_id')
+        .select('id, name, status, phone, ryze_instance_id, owner_id')
         .order('created_at', { ascending: false }),
     ]);
     setReplies(r.data || []);
     setLabels(l.data || []);
-    setInstances((inst.data as Instance[]) || []);
+    const instList = (inst.data as Instance[]) || [];
+    setInstances(instList);
+    void verifyStatuses(instList);
 
     if (isGestor) {
       const [u, s] = await Promise.all([
@@ -113,6 +120,24 @@ const WhatsAppAjustes = () => {
       })));
       setSectors((s.data as SectorRow[]) || []);
     }
+  };
+
+  // Confirma na WAHA o status das próprias instâncias ativas; o do banco pode
+  // estar velho (ex.: VPS caiu) e não deve ser exibido como verdade.
+  const verifyStatuses = async (list: Instance[]) => {
+    const active = list.filter(i => i.owner_id === user?.id && ['connected', 'connecting', 'qr'].includes(i.status));
+    if (!active.length) return;
+    const results = await Promise.allSettled(active.map(i => waha.status(i.id)));
+    const bad = new Set<string>();
+    setInstances(prev => prev.map(inst => {
+      const idx = active.findIndex(a => a.id === inst.id);
+      if (idx < 0) return inst;
+      const r = results[idx];
+      if (r.status === 'fulfilled' && r.value?.status) return { ...inst, status: r.value.status, phone: r.value.phone || inst.phone };
+      bad.add(inst.id);
+      return inst;
+    }));
+    setUnverified(bad);
   };
 
   useEffect(() => { loadAll(); }, [isGestor]);
@@ -166,10 +191,17 @@ const WhatsAppAjustes = () => {
 
   /* ─── Instances ─── */
   const MAX_INSTANCES = 5;
-  const canCreate = instances.length < MAX_INSTANCES;
+  const ownCount = instances.filter(i => i.owner_id === user?.id).length;
+  const canCreate = ownCount < MAX_INSTANCES;
+  // Proxy só aceita o dono nas ações de instância.
+  const canManage = (inst: Instance) => !!user && inst.owner_id === user.id;
 
   const handleCreate = async () => {
     if (!newName.trim()) return;
+    if (!canCreate) {
+      toast({ title: 'Limite atingido', description: `Você já tem ${MAX_INSTANCES} instâncias. Exclua uma para criar outra.`, variant: 'destructive' });
+      return;
+    }
     setCreating(true);
     try {
       const r = await waha.createInstance(newName.trim());
@@ -179,7 +211,7 @@ const WhatsAppAjustes = () => {
       if (created && created.status !== 'connected') {
         toast({ title: 'Instância criada!', description: 'Escaneie o QR Code para vincular o novo número.' });
         if (r?.qr) {
-          setQrOpen({ ...created, qr_code: r.qr });
+          setQrOpen({ instance: created, qr: r.qr, expired: false });
           watchConnection(created);
         } else {
           await handleConnect(created);
@@ -197,8 +229,19 @@ const WhatsAppAjustes = () => {
   const watchConnection = (inst: Instance) => {
     stopQrPoll();
     const startedAt = Date.now();
+    let qrIssuedAt = Date.now();
     const iv = window.setInterval(async () => {
-      if (Date.now() - startedAt > 120000) { stopQrPoll(); return; }
+      if (Date.now() - startedAt > 120000) {
+        stopQrPoll();
+        setQrOpen(prev => prev ? { ...prev, expired: true } : prev);
+        return;
+      }
+      if (Date.now() - qrIssuedAt > 25000) {
+        qrIssuedAt = Date.now();
+        const fresh = await waha.connect(inst.id).catch(() => null);
+        const freshQr = fresh?.qr || fresh?.raw?.base64 || fresh?.raw?.data?.base64 || fresh?.raw?.code;
+        if (freshQr) setQrOpen(prev => prev ? { ...prev, qr: freshQr, expired: false } : prev);
+      }
       const s = await waha.status(inst.id).catch(() => null);
       const connected = s?.status === 'connected' || s?.raw?.connection?.state === 'open';
       if (connected) {
@@ -224,7 +267,7 @@ const WhatsAppAjustes = () => {
         return;
       }
       const qrCode = r.qr || r.raw?.base64 || r.raw?.data?.base64 || r.raw?.code;
-      setQrOpen({ ...inst, qr_code: qrCode });
+      setQrOpen({ instance: inst, qr: qrCode || null, expired: false });
       watchConnection(inst);
     } catch (e: any) {
       toast({ title: 'Erro ao conectar', description: e.message, variant: 'destructive' });
@@ -252,17 +295,19 @@ const WhatsAppAjustes = () => {
   };
 
   const handleDisconnect = async (inst: Instance) => {
-    try { await waha.disconnect(inst.id); await loadAll(); toast({ title: 'Desconectado!' }); }
-    catch (e: any) { toast({ title: 'Erro', description: e.message, variant: 'destructive' }); }
+    // Serviço atual só para a sessão (não faz logout do aparelho).
+    if (!confirm(`Pausar a instância "${inst.name}"? A sessão para na WAHA, mas o número continua vinculado no celular (não é logout): ao reconectar, pode voltar sem pedir QR. Para desvincular de verdade, remova o dispositivo no WhatsApp do celular.`)) return;
+    try { await waha.disconnect(inst.id); await loadAll(); toast({ title: 'Instância pausada', description: 'Sessão parada na WAHA. O vínculo no celular continua.' }); }
+    catch (e: any) { toast({ title: 'Erro ao pausar', description: e.message, variant: 'destructive' }); }
   };
 
   const handleDelete = async (inst: Instance) => {
-    if (!confirm(`Excluir instância "${inst.name}"?`)) return;
-    try { await waha.deleteInstance(inst.id); await loadAll(); toast({ title: 'Excluída!' }); }
-    catch {
-      const { error } = await supabase.from('whatsapp_instances').delete().eq('id', inst.id);
-      if (error) toast({ title: 'Erro', description: error.message, variant: 'destructive' });
-      else { await loadAll(); toast({ title: 'Instância removida!' }); }
+    if (!confirm(`Excluir a instância "${inst.name}" apaga TAMBÉM todo o histórico dela: conversas, mensagens e contatos serão apagados do CRM e não dá para desfazer. Deseja excluir mesmo assim?`)) return;
+    try { await waha.deleteInstance(inst.id); await loadAll(); toast({ title: 'Instância excluída!' }); }
+    catch (e: any) {
+      // Se a WAHA falhar, não apaga do banco nem finge sucesso: a sessão pode
+      // continuar viva e o histórico deve ser preservado até resolver.
+      toast({ title: 'Não foi possível excluir', description: `${e.message || 'A WAHA recusou a exclusão.'} Nada foi apagado.`, variant: 'destructive' });
     }
   };
 
@@ -271,15 +316,34 @@ const WhatsAppAjustes = () => {
     if (!newUserEmail.trim() || !newUserName.trim() || !newUserPwd.trim()) return;
     setCreatingUser(true);
     try {
-      const { data, error } = await supabase.auth.signUp({
-        email: newUserEmail.trim(),
-        password: newUserPwd,
-        options: { data: { display_name: newUserName.trim(), role: newUserRole } },
+      // Mesmo caminho da tela de Usuários: cadastro público está desativado,
+      // então signUp falhava e o papel escolhido era ignorado.
+      const { data, error } = await supabase.functions.invoke('user-admin', {
+        body: {
+          action: 'create',
+          name: newUserName.trim(),
+          email: newUserEmail.trim().toLowerCase(),
+          password: newUserPwd,
+          role: newUserRole,
+          modules: DEFAULT_MODULES_BY_ROLE[newUserRole],
+        },
       });
-      if (error) throw error;
-      toast({ title: 'Usuário criado!', description: `${newUserEmail} cadastrado. Verifique o email de confirmação.` });
+      if (error || data?.error) {
+        let message = data?.error as string | undefined;
+        if (!message && error) {
+          try {
+            const context = (error as { context?: Response }).context;
+            if (context) {
+              const details = await context.clone().json();
+              message = details?.error || details?.message;
+            }
+          } catch { /* mantém mensagem padrão */ }
+        }
+        throw new Error(message || error?.message || 'Não foi possível criar o usuário.');
+      }
+      toast({ title: 'Usuário criado!', description: `${newUserEmail.trim()} já pode entrar com e-mail e senha.` });
       setNewUserEmail(''); setNewUserName(''); setNewUserPwd('');
-      setTimeout(() => loadAll(), 1500);
+      loadAll();
     } catch (e: any) {
       toast({ title: 'Erro ao criar usuário', description: e.message, variant: 'destructive' });
     } finally { setCreatingUser(false); }
@@ -409,7 +473,7 @@ const WhatsAppAjustes = () => {
                     <Input placeholder="Nome (ex: atendimento-01)" value={newName} onChange={e => setNewName(e.target.value)} onKeyDown={e => e.key === 'Enter' && handleCreate()} />
                     <Button onClick={handleCreate} disabled={creating} className="gap-1 whitespace-nowrap"><Plus size={14}/>Criar</Button>
                   </div>
-                  <p className="text-xs text-muted-foreground">{instances.length} de {MAX_INSTANCES} instâncias utilizadas.</p>
+                  <p className="text-xs text-muted-foreground">{ownCount} de {MAX_INSTANCES} instâncias suas utilizadas.</p>
                 </>
               ) : (
                 <div className="flex items-center gap-3 p-3 bg-amber-50 border border-amber-200 rounded-lg text-sm text-amber-700">
@@ -434,17 +498,19 @@ const WhatsAppAjustes = () => {
                     </div>
                   </div>
                   <div className="flex items-center gap-2 flex-wrap">
-                    <Badge className={statusColor(inst.status)}>{statusLabel(inst.status)}</Badge>
+                    <Badge className={statusColor(inst.status)} title={unverified.has(inst.id) ? 'Não foi possível confirmar este status na WAHA agora' : undefined}>{statusLabel(inst.status)}{unverified.has(inst.id) ? ' (não confirmado)' : ''}</Badge>
+                    {canManage(inst) && (<>
                     <Button variant="outline" size="sm" onClick={() => handleStatus(inst)} className="gap-1"><RefreshCcw size={13}/>Status</Button>
                     {inst.status !== 'connected' ? (
                       <Button size="sm" onClick={() => handleConnect(inst)} disabled={instLoading} className="gap-1"><QrCode size={13}/>Conectar</Button>
                     ) : (
                       <>
                         <Button size="sm" variant="outline" onClick={() => handleWebhook(inst)} className="gap-1"><Webhook size={13}/>Webhook</Button>
-                        <Button size="sm" variant="outline" onClick={() => handleDisconnect(inst)} className="gap-1 text-orange-600 hover:bg-orange-50"><LogOut size={13}/>Desconectar</Button>
+                        <Button size="sm" variant="outline" onClick={() => handleDisconnect(inst)} className="gap-1 text-orange-600 hover:bg-orange-50"><LogOut size={13}/>Pausar</Button>
                       </>
                     )}
                     <Button size="sm" variant="outline" onClick={() => handleDelete(inst)} className="gap-1 text-red-600 hover:bg-red-50"><Trash2 size={13}/>Excluir</Button>
+                    </>)}
                   </div>
                 </CardContent>
               </Card>
@@ -618,14 +684,18 @@ const WhatsAppAjustes = () => {
         <DialogContent className="max-w-sm text-center">
           <DialogHeader><DialogTitle>Escaneie o QR Code</DialogTitle></DialogHeader>
           <div className="flex flex-col items-center gap-3 py-4">
-            {qrOpen?.qr_code ? (
+            {qrOpen?.expired ? (
+              <div className="w-64 flex flex-col items-center justify-center bg-muted rounded-lg p-4 gap-3">
+                <QrCode size={48} className="text-muted-foreground/30"/>
+                <p className="text-xs text-muted-foreground">Este QR Code expirou. Gere um novo para vincular o aparelho.</p>
+                <Button size="sm" onClick={() => qrOpen && handleConnect(qrOpen.instance)} disabled={instLoading} className="gap-1">
+                  <RefreshCcw size={13}/>Gerar novo QR
+                </Button>
+              </div>
+            ) : isQrImage(qrOpen?.qr ?? null) ? (
               <>
-                <img src={qrOpen.qr_code} alt="QR Code" className="w-64 h-64 rounded-lg border bg-white p-2 object-contain"
-                  onError={e => {
-                    const img = e.currentTarget;
-                    if (qrOpen?.qr_code && !img.src.includes('qrserver.com'))
-                      img.src = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(qrOpen.qr_code)}`;
-                  }}
+                <img src={qrOpen!.qr!} alt="QR Code" className="w-64 h-64 rounded-lg border bg-white p-2 object-contain"
+                  onError={() => setQrOpen(prev => prev ? { ...prev, expired: true } : prev)}
                 />
                 <p className="text-xs font-medium text-green-600 animate-pulse">Aguardando leitura do QR Code...</p>
               </>

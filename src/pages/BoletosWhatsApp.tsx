@@ -23,7 +23,7 @@ type Boleto = {
   nome_extraido: string | null; cpf_cnpj_extraido: string | null; valor: number | null; vencimento: string | null;
   nosso_numero: string | null; linha_digitavel: string | null; codigo_barras: string | null; numero_documento: string | null;
   data_emissao: string | null; banco: string | null; whatsapp: string | null; mensagem: string | null; match_info: string | null;
-  status: string; api_message_id: string | null; api_resposta: string | null; enviado_em: string | null; erro: string | null; created_at: string;
+  status: string; api_message_id: string | null; api_resposta: string | null; enviado_em: string | null; erro: string | null; created_at: string; updated_at?: string | null;
 };
 type Cliente = { id: string; nome: string; razao_social: string | null; contato_nome: string | null; cpf_cnpj: string | null; whatsapp: string | null; email: string | null; observacoes: string | null };
 type Template = { id: string; nome: string; mensagem: string; ativo: boolean };
@@ -71,6 +71,29 @@ const fmtPhone = (s: string | null) => {
 };
 const waNumber = (s: string | null) => { const d = digits(s); if (d.length < 10) return null; return d.startsWith('55') && d.length >= 12 ? d : '55' + d; };
 
+// Teto diário de disparo (anti-banimento), configurável na aba Configurações.
+const DAILY_CAP_KEY = 'boletos_teto_diario';
+const DAILY_CAP_DEFAULT = 200;
+// Boleto preso em "enviando" há mais que isso é considerado interrompido.
+const ENVIANDO_STUCK_MS = 15 * 60 * 1000;
+// Não há campo de opt-out/descadastro no cadastro de clientes; como trava
+// mínima, observações com estes termos bloqueiam o envio para o cliente.
+const OPT_OUT_RE = /n[aã]o\s+(enviar|mandar)|descadastr|opt[\s-]?out|remover\s+da\s+lista/i;
+const clienteOptOut = (c?: Cliente | null) => !!c?.observacoes && OPT_OUT_RE.test(c.observacoes);
+// Documento do PDF diverge do documento do cliente selecionado?
+const docDivergente = (b: Boleto, c?: Cliente | null) => {
+  const pdf = digits(b.cpf_cnpj_extraido); const cli = digits(c?.cpf_cnpj);
+  return !!pdf && !!cli && pdf !== cli;
+};
+// Chaves de duplicidade de um boleto dentro do lote (arquivo idêntico OU
+// mesmo cliente/valor/vencimento/nosso número).
+const chavesBoleto = (b: Boleto) => [
+  ...(b.arquivo_hash ? [`hash:${b.arquivo_hash}`] : []),
+  ...((b.client_id || digits(b.cpf_cnpj_extraido)) && b.valor != null && b.vencimento
+    ? [`doc:${b.client_id || digits(b.cpf_cnpj_extraido)}|${b.valor}|${b.vencimento}|${b.nosso_numero || ''}`]
+    : []),
+];
+
 async function sha256(file: File) {
   const buf = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
   return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
@@ -110,8 +133,14 @@ export default function BoletosWhatsApp({ initialTab = 'conferencia' }: { initia
   const [preparandoReenvioTodos, setPreparandoReenvioTodos] = useState(false);
   const [clienteEdit, setClienteEdit] = useState<Partial<Cliente> | null>(null);
   const [tplEdit, setTplEdit] = useState<Partial<Template> | null>(null);
+  const [dailyCap, setDailyCap] = useState<number>(() => {
+    const v = Number(localStorage.getItem(DAILY_CAP_KEY));
+    return Number.isFinite(v) && v > 0 ? v : DAILY_CAP_DEFAULT;
+  });
   const fileRef = useRef<HTMLInputElement>(null);
   const cancelRef = useRef(false);
+  const sendingRef = useRef(false); // um único loop de envio por vez nesta aba
+  const recoveredRef = useRef<Set<string>>(new Set());
 
   const load = useCallback(async () => {
     if (!user) return;
@@ -122,7 +151,21 @@ export default function BoletosWhatsApp({ initialTab = 'conferencia' }: { initia
       supabase.from('boleto_envio_logs').select('*').eq('user_id', user.id).order('created_at', { ascending: false }).limit(1000),
       supabase.from('whatsapp_instances').select('id,name,status,phone').order('created_at'),
     ]);
-    setBoletos(b.data || []); setClientes(c.data || []); setLogs(l.data || []); setInstances(i.data || []);
+    const lista: Boleto[] = b.data || [];
+    // Recuperação: boleto preso em "enviando" (aba fechada, queda de conexão)
+    // volta para revisão com aviso — nunca é reenviado automaticamente, pois
+    // não sabemos se a mensagem chegou ao cliente.
+    const presos = lista.filter((x) => x.status === 'enviando' && !recoveredRef.current.has(x.id)
+      && Date.now() - new Date(x.updated_at || x.created_at).getTime() > ENVIANDO_STUCK_MS);
+    if (presos.length) {
+      presos.forEach((x) => recoveredRef.current.add(x.id));
+      await Promise.all(presos.map((x) => supabase.from('boleto_envios')
+        .update({ status: 'aguardando_revisao', match_info: 'Envio interrompido (preso em "enviando"). Confira se o cliente recebeu antes de reenviar.' })
+        .eq('id', x.id).eq('status', 'enviando')));
+      presos.forEach((x) => { x.status = 'aguardando_revisao'; x.match_info = 'Envio interrompido (preso em "enviando"). Confira se o cliente recebeu antes de reenviar.'; });
+      toast.warning(`${presos.length} boleto(s) estavam presos em "enviando" e voltaram para revisão. Confira se o cliente já recebeu antes de reenviar.`);
+    }
+    setBoletos(lista); setClientes(c.data || []); setLogs(l.data || []); setInstances(i.data || []);
     let tpls: Template[] = t.data || [];
     if (!tpls.length) {
       const { data } = await supabase.from('boleto_mensagem_templates').insert({ nome: 'Padrão', mensagem: DEFAULT_TEMPLATE }).select();
@@ -173,10 +216,17 @@ export default function BoletosWhatsApp({ initialTab = 'conferencia' }: { initia
     if (!pdfs.length) return toast.error('Selecione arquivos PDF');
     setUploading({ done: 0, total: pdfs.length });
     const novos: string[] = []; let dup = 0;
+    const hashesNaSelecao = new Set<string>(); // o state `boletos` não atualiza durante o loop
     for (const f of pdfs) {
       try {
         if (f.size > 20 * 1024 * 1024) { toast.error(`${f.name}: arquivo maior que 20MB`); continue; }
         const hash = await sha256(f);
+        if (hashesNaSelecao.has(hash)) {
+          dup++;
+          toast.warning(`${f.name}: arquivo repetido nesta seleção — importado uma única vez.`);
+          continue;
+        }
+        hashesNaSelecao.add(hash);
         const existente = boletos.find((b) => b.arquivo_hash === hash && b.status !== 'cancelado');
         if (existente) {
           dup++;
@@ -237,7 +287,13 @@ export default function BoletosWhatsApp({ initialTab = 'conferencia' }: { initia
     } catch (error: any) {
       return toast.error(`Não foi possível validar a conexão WAHA: ${error?.message || 'erro de conexão'}`);
     }
-    const validos = lista.filter((b) => b.status === 'pronto_envio' && waNumber(b.whatsapp));
+    const prontosComNumero = lista.filter((b) => b.status === 'pronto_envio' && waNumber(b.whatsapp));
+    const bloqueados = prontosComNumero.filter((b) => {
+      const c = b.client_id ? clienteById[b.client_id] : null;
+      return docDivergente(b, c) || clienteOptOut(c);
+    });
+    if (bloqueados.length) toast.warning(`${bloqueados.length} boleto(s) foram retirados do lote por documento divergente ou descadastro do cliente. Confira na revisão.`);
+    const validos = prontosComNumero.filter((b) => !bloqueados.includes(b));
     if (!validos.length) return toast.error('Nenhum boleto pronto para envio com número de WhatsApp válido');
     setConfirmSend(validos);
   };
@@ -247,19 +303,57 @@ export default function BoletosWhatsApp({ initialTab = 'conferencia' }: { initia
     (o.client_id && o.client_id === b.client_id && o.valor === b.valor && o.vencimento === b.vencimento && (o.nosso_numero || '') === (b.nosso_numero || ''))
   ));
 
-  const enviar = async (lista: Boleto[], forcar = false) => {
+  const enviadosHoje = () => {
+    const hoje = new Date().toLocaleDateString('sv-SE');
+    return boletos.filter((b) => b.status === 'enviado' && b.enviado_em
+      && new Date(b.enviado_em).toLocaleDateString('sv-SE') === hoje).length;
+  };
+
+  const enviar = async (listaOriginal: Boleto[], forcar = false) => {
+    if (sendingRef.current) return toast.warning('Já existe um envio em andamento. Aguarde terminar para iniciar outro.');
     setConfirmSend(null);
+    // Teto diário anti-banimento: o excedente continua "pronto" para amanhã.
+    const restantesHoje = Math.max(0, dailyCap - enviadosHoje());
+    let lista = listaOriginal;
+    if (lista.length > restantesHoje) {
+      lista = lista.slice(0, restantesHoje);
+      toast.warning(`Teto diário de ${dailyCap} envios: ${lista.length} serão enviados agora e ${listaOriginal.length - lista.length} ficam prontos para o próximo dia (ajuste em Configurações).`);
+      if (!lista.length) return;
+    }
+    sendingRef.current = true;
     cancelRef.current = false;
     setSending({ total: lista.length, ok: 0, err: 0, done: 0 });
+    const vistosNoLote = new Set<string>(); // duplicidade dentro do próprio lote
+    const enviadosNoLote = new Set<string>();
+    let duplicadosNoLote = 0;
+    try {
     for (const b of lista) {
       if (cancelRef.current) break;
+      const chaves = chavesBoleto(b);
+      const c = b.client_id ? clienteById[b.client_id] : null;
+      if (chaves.some((k) => vistosNoLote.has(k) || enviadosNoLote.has(k))) {
+        duplicadosNoLote++;
+        await supabase.from('boleto_envios').update({ status: 'aguardando_revisao', match_info: 'Duplicado dentro do lote: boleto igual já processado neste envio.' }).eq('id', b.id);
+        setSending((s) => s && { ...s, err: s.err + 1, done: s.done + 1 });
+        continue;
+      }
+      chaves.forEach((k) => vistosNoLote.add(k));
+      if (!forcar && docDivergente(b, c)) {
+        await supabase.from('boleto_envios').update({ status: 'aguardando_revisao', match_info: `Documento divergente: PDF é de ${fmtDoc(b.cpf_cnpj_extraido)} e o cliente selecionado é ${fmtDoc(c?.cpf_cnpj ?? null)}. Confira antes de enviar.` }).eq('id', b.id);
+        setSending((s) => s && { ...s, err: s.err + 1, done: s.done + 1 });
+        continue;
+      }
+      if (clienteOptOut(c)) {
+        await supabase.from('boleto_envios').update({ status: 'aguardando_revisao', match_info: 'Cliente pediu para não receber mensagens (descadastro nas observações). Envio bloqueado.' }).eq('id', b.id);
+        setSending((s) => s && { ...s, err: s.err + 1, done: s.done + 1 });
+        continue;
+      }
       const dup = jaEnviado(b);
       if (dup && !forcar) {
         await supabase.from('boleto_envios').update({ status: 'aguardando_revisao', match_info: `Possível duplicidade: boleto igual enviado em ${dtBR(dup.enviado_em)}` }).eq('id', b.id);
         setSending((s) => s && { ...s, err: s.err + 1, done: s.done + 1 });
         continue;
       }
-      const c = b.client_id ? clienteById[b.client_id] : null;
       const msg = renderMensagem(template, b, c);
       const numero = waNumber(b.whatsapp)!;
       // trava: só envia se ainda estiver pronto (evita duplo envio em abas diferentes)
@@ -270,29 +364,51 @@ export default function BoletosWhatsApp({ initialTab = 'conferencia' }: { initia
         if (se || !signed) throw new Error('Não foi possível gerar o link do PDF');
         const r: any = await waha.sendMedia(instanceId, numero, signed.signedUrl, 'document', msg, 'application/pdf', b.arquivo_nome || 'boleto.pdf');
         const apiId = r?.wa_message_id || r?.messageId || r?.id?._serialized || r?.id || r?.data?.messageId || r?.data?.id || null;
-        await supabase.from('boleto_envios').update({ status: 'enviado', enviado_em: new Date().toISOString(), api_message_id: apiId, api_resposta: 'Mensagem enviada com sucesso', erro: null }).eq('id', b.id);
-        await supabase.from('boleto_envio_logs').insert({ boleto_id: b.id, status: 'enviado', whatsapp: numero, resposta: 'Mensagem enviada com sucesso' });
+        chaves.forEach((k) => enviadosNoLote.add(k));
+        const { error: updErr } = await supabase.from('boleto_envios').update({ status: 'enviado', enviado_em: new Date().toISOString(), api_message_id: apiId, api_resposta: 'Mensagem enviada com sucesso', erro: null }).eq('id', b.id);
+        if (updErr) toast.warning(`${b.arquivo_nome}: mensagem enviada, mas falhou ao registrar no sistema (${updErr.message}). Não reenvie sem conferir.`);
+        const { error: logErr } = await supabase.from('boleto_envio_logs').insert({ boleto_id: b.id, status: 'enviado', whatsapp: numero, resposta: 'Mensagem enviada com sucesso' });
+        if (logErr) console.error('[boletos] falha ao gravar log de envio', logErr);
         setSending((s) => s && { ...s, ok: s.ok + 1, done: s.done + 1 });
       } catch (e: any) {
         const m = e?.message || 'Falha no envio';
-        await supabase.from('boleto_envios').update({ status: 'erro', erro: m, api_resposta: m }).eq('id', b.id);
-        await supabase.from('boleto_envio_logs').insert({ boleto_id: b.id, status: 'erro', whatsapp: numero, resposta: m });
+        const { error: updErr } = await supabase.from('boleto_envios').update({ status: 'erro', erro: m, api_resposta: m }).eq('id', b.id);
+        if (updErr) toast.warning(`${b.arquivo_nome}: envio falhou e também não foi possível registrar o erro (${updErr.message}).`);
+        const { error: logErr } = await supabase.from('boleto_envio_logs').insert({ boleto_id: b.id, status: 'erro', whatsapp: numero, resposta: m });
+        if (logErr) console.error('[boletos] falha ao gravar log de erro', logErr);
         setSending((s) => s && { ...s, err: s.err + 1, done: s.done + 1 });
       }
       // intervalo entre envios para evitar bloqueio
       await new Promise((r) => setTimeout(r, 4000 + Math.random() * 3000));
     }
+    } finally {
+      sendingRef.current = false;
+    }
+    if (duplicadosNoLote) toast.warning(`${duplicadosNoLote} boleto(s) duplicado(s) no lote foram separados para revisão e não foram enviados de novo.`);
     await load();
     setSending(null);
   };
 
-  const reenviar = (b: Boleto) => {
-    if (!window.confirm(`⚠️ Este boleto já foi enviado em ${dtBR(b.enviado_em)}.\\n\\nDeseja realmente reenviar?`)) return;
-    supabase.from('boleto_envios').update({ status: 'pronto_envio' }).eq('id', b.id).then(async () => {
-      await load();
-      if (!instanceId) return toast.error('Escolha o WhatsApp de envio na aba Configurações');
-      enviar([{ ...b, status: 'pronto_envio' }], true);
-    });
+  const reenviar = async (b: Boleto) => {
+    if (sendingRef.current) return toast.warning('Já existe um envio em andamento. Aguarde terminar.');
+    // Valida destinatário e instância ANTES de marcar como pronto: boleto já
+    // enviado nunca entra no lote comum sem esta ação explícita de reenvio.
+    const numero = waNumber(b.whatsapp || (b.client_id ? clienteById[b.client_id]?.whatsapp : null));
+    if (!numero) return toast.error('Este boleto está sem WhatsApp válido. Corrija na revisão antes de reenviar.');
+    if (!instanceId) return toast.error('Escolha o WhatsApp de envio na aba Configurações');
+    try {
+      const statusAtual = await waha.status(instanceId);
+      if (statusAtual?.status !== 'connected') return toast.error('O WhatsApp não está conectado à WAHA. Conecte pelo QR Code antes de reenviar.');
+    } catch (error: any) {
+      return toast.error(`Não foi possível validar a conexão WAHA: ${error?.message || 'erro de conexão'}`);
+    }
+    if (!window.confirm(`⚠️ Este boleto já foi enviado em ${dtBR(b.enviado_em)} para ${fmtPhone(numero)}.\n\nDeseja realmente reenviar?`)) return;
+    const { data, error } = await supabase.from('boleto_envios').update({ status: 'pronto_envio', whatsapp: numero })
+      .eq('id', b.id).eq('status', 'enviado').select('id');
+    if (error) return toast.error('Não foi possível preparar o reenvio: ' + error.message);
+    if (!data?.length) return toast.error('Este boleto não está mais como enviado. Atualize a página e confira o status.');
+    await load();
+    await enviar([{ ...b, status: 'pronto_envio', whatsapp: numero }], true);
   };
 
   const reenviarErro = async (b: Boleto) => {
@@ -336,8 +452,13 @@ export default function BoletosWhatsApp({ initialTab = 'conferencia' }: { initia
         toast.error('O WhatsApp não está conectado à WAHA. Conecte pelo QR Code antes de reenviar.');
         return;
       }
-      const avisoSemNumero = semNumero ? `\\n\\n${semNumero} boleto(s) sem WhatsApp serão ignorados.` : '';
-      if (!window.confirm(`Confirma o reenvio de TODOS os ${validos.length} boletos com erro?\\n\\nOs PDFs serão enviados um por vez, com intervalo de alguns segundos.${avisoSemNumero}\\n\\nDeseja continuar?`)) return;
+      const avisoSemNumero = semNumero ? `\n\n${semNumero} boleto(s) sem WhatsApp serão ignorados.` : '';
+      const amostra = validos.slice(0, 10).map((item) => {
+        const c = item.boleto.client_id ? clienteById[item.boleto.client_id] : null;
+        return `• ${c?.nome || item.boleto.nome_extraido || item.boleto.arquivo_nome} — ${fmtPhone(item.numero)}`;
+      }).join('\n');
+      const resto = validos.length > 10 ? `\n• … e mais ${validos.length - 10} boleto(s)` : '';
+      if (!window.confirm(`Confirma o reenvio de TODOS os ${validos.length} boletos com erro?\n\nDestinatários${validos.length > 10 ? ' (primeiros 10)' : ''}:\n${amostra}${resto}\n\nTeto diário: ${dailyCap} envios (já enviados hoje: ${enviadosHoje()}). Os PDFs serão enviados um por vez, com intervalo de alguns segundos.${avisoSemNumero}\n\nDeseja continuar?`)) return;
 
       const fila: Boleto[] = [];
       for (const item of validos) {
@@ -450,6 +571,21 @@ export default function BoletosWhatsApp({ initialTab = 'conferencia' }: { initia
   // ---------- Revisão ----------
   const salvarRevisao = async () => {
     if (!review) return;
+    const clienteSel = review.client_id ? clienteById[review.client_id] : null;
+    // Trava de documento: PDF de uma pessoa não pode ir para o cliente de outra.
+    if (docDivergente(review, clienteSel)) {
+      const seguir = window.confirm(`⚠️ Documento divergente!\n\nO boleto é de ${fmtDoc(review.cpf_cnpj_extraido)} (${review.nome_extraido || 'pagador lido do PDF'}), mas o cliente selecionado é ${clienteSel?.nome} (${fmtDoc(clienteSel?.cpf_cnpj ?? null)}).\n\nEnviar assim pode mandar dados financeiros para a pessoa errada. Deseja salvar mesmo assim, mantendo o boleto EM REVISÃO (sem liberar para envio)?`);
+      if (!seguir) return;
+      const { error } = await supabase.from('boleto_envios').update({
+        client_id: review.client_id, valor: review.valor, vencimento: review.vencimento, whatsapp: digits(review.whatsapp) || null,
+        cpf_cnpj_extraido: review.cpf_cnpj_extraido, nome_extraido: review.nome_extraido,
+        status: 'aguardando_revisao', match_info: `Documento divergente: PDF ${fmtDoc(review.cpf_cnpj_extraido)} × cliente ${fmtDoc(clienteSel?.cpf_cnpj ?? null)}. Corrija o cliente ou o documento para liberar.`, erro: null,
+      }).eq('id', review.id);
+      if (error) return toast.error(error.message);
+      toast.warning('Salvo em revisão por divergência de documento. Não será enviado até corrigir.');
+      setReview(null); load();
+      return;
+    }
     const ok = review.client_id && review.valor && review.vencimento && waNumber(review.whatsapp);
     const { error } = await supabase.from('boleto_envios').update({
       client_id: review.client_id, valor: review.valor, vencimento: review.vencimento, whatsapp: digits(review.whatsapp) || null,
@@ -463,6 +599,11 @@ export default function BoletosWhatsApp({ initialTab = 'conferencia' }: { initia
 
   const salvarCliente = async () => {
     if (!clienteEdit?.nome?.trim()) return toast.error('Informe o nome');
+    const docNovo = digits(clienteEdit.cpf_cnpj);
+    if (docNovo) {
+      const duplicado = clientes.find((c) => c.id !== clienteEdit.id && digits(c.cpf_cnpj) === docNovo);
+      if (duplicado && !window.confirm(`⚠️ Já existe um cliente com o documento ${fmtDoc(docNovo)}: ${duplicado.nome}.\n\nDocumento duplicado pode fazer o boleto ir para a pessoa errada. Deseja salvar mesmo assim?`)) return;
+    }
     const payload = {
       nome: clienteEdit.nome.trim().slice(0, 200), razao_social: clienteEdit.razao_social?.trim() || null,
       contato_nome: clienteEdit.contato_nome?.trim().slice(0, 160) || null,
@@ -768,6 +909,15 @@ export default function BoletosWhatsApp({ initialTab = 'conferencia' }: { initia
               </Select>
             </div>
             <p className="text-xs text-muted-foreground">Usa a mesma conexão da Central de WhatsApp. Para conectar um número novo, vá em WhatsApp → Ajustes. Os dados de acesso ficam protegidos no servidor.</p>
+            <div className="space-y-1">
+              <Label>Teto de envios por dia (anti-banimento)</Label>
+              <Input type="number" min={1} max={2000} value={dailyCap} className="max-w-[160px]"
+                onChange={(e) => {
+                  const v = Math.max(1, Math.min(2000, Number(e.target.value) || DAILY_CAP_DEFAULT));
+                  setDailyCap(v); localStorage.setItem(DAILY_CAP_KEY, String(v));
+                }} />
+              <p className="text-xs text-muted-foreground">Padrão: {DAILY_CAP_DEFAULT}/dia. Ao atingir o teto, os boletos restantes continuam prontos para o próximo dia. Já enviados hoje: {enviadosHoje()}.</p>
+            </div>
           </div>
         </TabsContent>
       </Tabs>
@@ -787,6 +937,11 @@ export default function BoletosWhatsApp({ initialTab = 'conferencia' }: { initia
                   <div>Banco: {review.banco || '—'} · Emissão: {dateBR(review.data_emissao)}</div>
                   <div className="break-all">Linha digitável: {review.linha_digitavel || '—'}</div>
                   {review.match_info && <div className="text-amber-700">{review.match_info}</div>}
+                  {docDivergente(review, review.client_id ? clienteById[review.client_id] : null) && (
+                    <div className="rounded border border-red-300 bg-red-50 p-2 text-red-900">
+                      ⚠️ Documento divergente: o PDF é de {fmtDoc(review.cpf_cnpj_extraido)} e o cliente selecionado é {fmtDoc(clienteById[review.client_id!]?.cpf_cnpj ?? null)}. O boleto não será liberado para envio até corrigir.
+                    </div>
+                  )}
                 </div>
                 <div className="space-y-1">
                   <Label>Cliente</Label>
@@ -832,6 +987,14 @@ export default function BoletosWhatsApp({ initialTab = 'conferencia' }: { initia
                 <b>{confirmSend?.length} boletos</b><br />
                 <b>{new Set(confirmSend?.map((b) => b.client_id)).size} clientes</b><br />
                 <b>{confirmSend?.length} mensagens</b><br /><br />
+                Destinatários{confirmSend && confirmSend.length > 10 ? ' (primeiros 10)' : ''}:<br />
+                {confirmSend?.slice(0, 10).map((b) => {
+                  const c = b.client_id ? clienteById[b.client_id] : null;
+                  return <span key={b.id}>• {c?.nome || b.nome_extraido || b.arquivo_nome} — {fmtPhone(b.whatsapp)} — {brl(b.valor)}<br /></span>;
+                })}
+                {confirmSend && confirmSend.length > 10 && <>• … e mais {confirmSend.length - 10} boleto(s)<br /></>}
+                <br />
+                Teto diário: {dailyCap} envios (já enviados hoje: {enviadosHoje()}).<br />
                 Pelo WhatsApp: {inst?.name}. Os envios são feitos um por vez, com intervalo de alguns segundos. Deseja continuar?</div>
             </AlertDialogDescription>
           </AlertDialogHeader>

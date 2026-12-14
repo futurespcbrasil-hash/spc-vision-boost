@@ -77,7 +77,7 @@ Deno.serve(async (req: Request) => {
   let event: any;
   try { event = await req.json(); } catch { return json({ error: "Invalid JSON" }, 400); }
   const eventName = str(event?.event);
-  if (!["message", "message.any", "message.ack", "message.ack.group", "message.revoked", "message.revoke", "message.deleted", "message.delete", "message.reaction", "state.change", "session.status"].includes(eventName)) {
+  if (!["message", "message.any", "message.ack", "message.ack.group", "message.revoked", "message.revoke", "message.deleted", "message.delete", "message.edited", "message.edit", "message.reaction", "state.change", "session.status"].includes(eventName)) {
     return json({ accepted: true, ignored: true });
   }
 
@@ -125,7 +125,7 @@ Deno.serve(async (req: Request) => {
       }
       if (acknowledgedMessage) break;
     }
-    if (!acknowledgedMessage) return json({ accepted: true, notFound: true });
+    if (!acknowledgedMessage) return json({ error: "Mensagem do ACK ainda não encontrada; reentregar." }, 503);
     if (acknowledgedMessage.text === "[crm_deleted]" || acknowledgedMessage.status === "deleted") {
       return json({ accepted: true, ignored: true, deleted: true });
     }
@@ -147,7 +147,7 @@ Deno.serve(async (req: Request) => {
     const { data: target, error: targetError } = await db.from("whatsapp_messages")
       .select("id,chat_id").eq("instance_id", instance.id).eq("wa_message_id", targetMessageId).maybeSingle();
     if (targetError) return databaseFailure("reaction_target_lookup", targetError, "Reaction target lookup failed");
-    if (!target) return json({ accepted: true, notFound: true });
+    if (!target) return json({ error: "Mensagem alvo da reação ainda não encontrada; reentregar." }, 503);
     const reactionId = str(payload?.id?._serialized || payload?.id || payload?.key?.id);
     const reactionRow = {
       chat_id: target.chat_id, instance_id: instance.id, wa_message_id: reactionId || null,
@@ -163,6 +163,23 @@ Deno.serve(async (req: Request) => {
     if (reactionError) return databaseFailure("reaction_upsert", reactionError, "Failed to save message reaction");
     return json({ accepted: true, reaction: true });
   }
+  if (eventName === "message.edited" || eventName === "message.edit") {
+    const editedId = str(payload?.editedMessageId?._serialized || payload?.editedMessageId ||
+      payload?.messageId?._serialized || payload?.messageId || payload?.id?._serialized ||
+      payload?.id || payload?.key?.id);
+    const editedText = str(payload?.body || payload?.text || payload?.editedText || payload?.newText);
+    if (!editedId) return json({ accepted: true, ignored: true, reason: "missing message id" });
+    const { data: editedRow, error: editedLookupError } = await db.from("whatsapp_messages")
+      .select("id,chat_id,text").eq("instance_id", instance.id).eq("wa_message_id", editedId).maybeSingle();
+    if (editedLookupError) return databaseFailure("edited_message_lookup", editedLookupError, "Edited message lookup failed");
+    if (!editedRow) return json({ error: "Mensagem editada ainda não encontrada; reentregar." }, 503);
+    if (editedRow.text === "[crm_deleted]") return json({ accepted: true, ignored: true, deleted: true });
+    const { error: editedUpdateError } = await db.from("whatsapp_messages")
+      .update({ text: editedText, raw: { crm_edited: true, edited_at: new Date().toISOString(), event: payload } })
+      .eq("id", editedRow.id);
+    if (editedUpdateError) return databaseFailure("edited_message_update", editedUpdateError, "Failed to save edited message");
+    return json({ accepted: true, edited: true });
+  }
   // Exclusões/revogações no telefone são refletidas no CRM em tempo real via Realtime.
   if (["message.revoked", "message.revoke", "message.deleted", "message.delete"].includes(eventName)) {
     const revokeId = str(payload?.revokedMessageId?._serialized || payload?.revokedMessageId ||
@@ -173,7 +190,7 @@ Deno.serve(async (req: Request) => {
       .select("id,chat_id,timestamp,wa_message_id").eq("instance_id", instance.id)
       .eq("wa_message_id", revokeId).maybeSingle();
     if (findError) return databaseFailure("revoked_message_lookup", findError, "Deleted message lookup failed");
-    if (!oldMessage) return json({ accepted: true, notFound: true });
+    if (!oldMessage) return json({ error: "Mensagem revogada ainda não encontrada; reentregar." }, 503);
     const { error: deleteError } = await db.from("whatsapp_messages")
       .update({ text: "[crm_deleted]", status: "deleted", raw: { crm_deleted: true, deleted_at: new Date().toISOString(), event: payload } })
       .eq("id", oldMessage.id);
@@ -203,6 +220,8 @@ Deno.serve(async (req: Request) => {
   // WAHA pode entregar message e message.any para a mesma mensagem. Deduplicar
   // antes de alterar unread_count/last_message para não contar o mesmo evento duas vezes.
   const messageId = str(payload?.id?._serialized || payload?.id || payload?.key?.id);
+  // Sem ID não há como gravar/deduplicar: não mexer em resumo, unread nem automação.
+  if (!messageId) return json({ accepted: true, ignored: true, reason: "missing message id" });
   if (messageId) {
     const { data: duplicate, error: duplicateError } = await db.from("whatsapp_messages")
       .select("id").eq("instance_id", instance.id).eq("wa_message_id", messageId).maybeSingle();
@@ -247,7 +266,7 @@ Deno.serve(async (req: Request) => {
   const mediaUrl = str(payload?.media?.url || payload?.mediaUrl) || null;
   const avatar = str(payload?._data?.profilePicThumbObj?.eurl || payload?.profilePictureUrl) || null;
 
-  let { data: existingChat } = await db.from("whatsapp_chats").select("id,unread_count,contact_number,contact_name,wa_chat_id,assigned_to,lead_id,funnel_stage")
+  let { data: existingChat } = await db.from("whatsapp_chats").select("id,unread_count,contact_number,contact_name,wa_chat_id,assigned_to,lead_id,funnel_stage,avatar_url,last_message_at,last_message")
     .eq("instance_id", instance.id).eq("wa_chat_id", waChatId).maybeSingle();
   // If WAHA alternates between a phone JID and a LID, match by the alternate phone JID.
   if (contactNumber.length >= 10 && !waChatId.endsWith("@g.us")) {
@@ -255,7 +274,7 @@ Deno.serve(async (req: Request) => {
     // matching. If legacy aliases exist, prefer the LID row used by WAHA for history.
     const lookupVariants = whatsappPhoneLookupVariants(contactNumber);
     const candidates = await db.from("whatsapp_chats")
-      .select("id,unread_count,contact_number,contact_name,wa_chat_id,assigned_to")
+      .select("id,unread_count,contact_number,contact_name,wa_chat_id,assigned_to,avatar_url,last_message_at,last_message")
       .eq("instance_id", instance.id).eq("is_group", false)
       .in("contact_number", lookupVariants).limit(50);
     if (candidates.error) return databaseFailure("chat_deduplication_lookup", candidates.error, "Chat deduplication lookup failed");
@@ -270,7 +289,7 @@ Deno.serve(async (req: Request) => {
     // contact name matches exactly, and there is exactly one candidate.
     if (!lidMatch && incomingName && !existingChat) {
       const { data: namedLids, error: namedLidsError } = await db.from("whatsapp_chats")
-        .select("id,unread_count,contact_number,contact_name,wa_chat_id,assigned_to")
+        .select("id,unread_count,contact_number,contact_name,wa_chat_id,assigned_to,avatar_url,last_message_at,last_message")
         .eq("instance_id", instance.id).eq("is_group", false)
         .eq("contact_name", incomingName).like("wa_chat_id", "%@lid").limit(20);
       if (namedLidsError) return databaseFailure("legacy_lid_recovery_lookup", namedLidsError, "Chat identity lookup failed");
@@ -309,7 +328,7 @@ Deno.serve(async (req: Request) => {
       wa_number: persistedContactNumber,
       name: savedNameIsUseful ? previousName : (incomingName || persistedContactNumber),
       push_name: incomingName || null,
-      avatar_url: avatar,
+      ...(avatar ? { avatar_url: avatar } : {}),
       is_group: false,
       updated_at: new Date().toISOString(),
     }, { onConflict: "instance_id,wa_number" });
@@ -322,14 +341,21 @@ Deno.serve(async (req: Request) => {
   let effectiveWaChatId = str(existingChat?.wa_chat_id).endsWith("@lid")
     ? str(existingChat?.wa_chat_id)
     : waChatId;
+  const existingSummaryAt = existingChat?.last_message_at ? Date.parse(existingChat.last_message_at) : 0;
+  const summaryIsFresh = !existingSummaryAt || Date.parse(sentAt) >= existingSummaryAt;
   if (chatId) {
     const { error: chatUpdateError } = await db.from("whatsapp_chats").update({
-      // Prefer the WAHA LID when it is known for this phone, so message history opens
-      // against the identifier accepted by the active WhatsApp session.
       wa_chat_id: effectiveWaChatId,
-      contact_number: persistedContactNumber, contact_name: contactName, avatar_url: avatar,
-      last_message: body || (messageType !== "text" ? `[${messageType}]` : ""),
-      last_message_at: sentAt, unread_count: existingChat?.unread_count || 0,
+      contact_number: persistedContactNumber || str(existingChat?.contact_number),
+      contact_name: contactName,
+      // Payload sem avatar nunca apaga o avatar já salvo.
+      avatar_url: avatar || existingChat?.avatar_url || null,
+      // Evento atrasado não regride preview nem ordenação da conversa.
+      ...(summaryIsFresh ? {
+        last_message: body || (messageType !== "text" ? `[${messageType}]` : ""),
+        last_message_at: sentAt,
+      } : {}),
+      unread_count: existingChat?.unread_count || 0,
       is_group: waChatId.endsWith("@g.us"), updated_at: new Date().toISOString(),
     }).eq("id", chatId);
     if (chatUpdateError) logDatabaseFailure("chat_summary_update", chatUpdateError);
@@ -364,7 +390,7 @@ Deno.serve(async (req: Request) => {
         media_mime: str(payload?.media?.mimetype) || null,
         media_filename: str(payload?.media?.filename) || null,
         status: fromMe ? (normalizeWhatsAppAck(payload?.ack, payload?.ackName) || "1") : "received", timestamp: sentAt, raw: payload,
-        sent_by: fromMe ? instance.owner_id : null,
+        sent_by: null,
     }, { onConflict: "instance_id,wa_message_id", ignoreDuplicates: true })
       .select("id").maybeSingle();
     if (error) return databaseFailure("message_insert", error, "Failed to persist message");
@@ -426,7 +452,7 @@ Deno.serve(async (req: Request) => {
 
   // Increment unread only after the message has been accepted by the unique message-ID
   // constraint. This prevents duplicate message/message.any deliveries from inflating the badge.
-  if (!fromMe && chatId) {
+  if (!fromMe && chatId && summaryIsFresh) {
     const { error: unreadUpdateError } = await db.rpc("increment_whatsapp_chat_unread_count", {
       p_chat_id: chatId,
       p_instance_id: instance.id,
@@ -445,10 +471,14 @@ Deno.serve(async (req: Request) => {
         .in("survey_status", ["sent", "pending"]).order("closed_at", { ascending: false }).limit(1).maybeSingle();
       if (surveyLookupError) throw surveyLookupError;
       const surveyAge = pendingSurvey?.survey_sent_at ? Date.now() - new Date(pendingSurvey.survey_sent_at).getTime() : null;
-      // A resposta pode chegar antes de o envio da pesquisa terminar de gravar survey_sent_at.
-      // Aceitar respostas 1–5 enquanto a pesquisa estiver pendente, ou até 7 dias após o envio.
+      const closedAge = pendingSurvey?.closed_at ? Date.now() - new Date(pendingSurvey.closed_at).getTime() : null;
+      // Janela da pesquisa: 48h após o envio. Sem survey_sent_at, só aceita na
+      // corrida curta logo após o fechamento (10 min) — fora disso, um "2" é
+      // escolha de menu, não nota, e não pode ser consumido pela pesquisa.
       const isRatingReply = /^[1-5]$/.test(trimmedReply);
-      const surveyWithinWindow = surveyAge === null || (surveyAge >= -5 * 60 * 1000 && surveyAge <= 7 * 24 * 60 * 60 * 1000);
+      const surveyWithinWindow = surveyAge !== null
+        ? (surveyAge >= -5 * 60 * 1000 && surveyAge <= 48 * 60 * 60 * 1000)
+        : (closedAge !== null && closedAge >= 0 && closedAge <= 10 * 60 * 1000);
       if (pendingSurvey && isRatingReply && surveyWithinWindow) {
         const { data: updatedRating, error: ratingError } = await db.from("whatsapp_service_sessions").update({
           rating: Number(trimmedReply), rating_received_at: sentAt, survey_status: "responded", updated_at: new Date().toISOString(),
@@ -465,8 +495,9 @@ Deno.serve(async (req: Request) => {
               method: "POST",
               headers: { "Content-Type": "application/json", "X-Api-Key": apiKey },
               body: JSON.stringify({ session, chatId: effectiveWaChatId, text: thankYou }),
+              signal: AbortSignal.timeout(15_000),
             });
-            if (!response.ok) console.error("[waha-webhook] Could not send rating thank-you:", response.status);
+            if (!response.ok) return json({ error: "Nota registrada, mas o agradecimento não foi enviado." }, 502);
           } else {
             console.error("[waha-webhook] WAHA_API_URL/WAHA_API_KEY missing; rating saved but thank-you was not sent.");
           }
@@ -474,7 +505,7 @@ Deno.serve(async (req: Request) => {
         }
       }
       // Não descartar uma pesquisa por uma resposta numérica recebida durante a corrida de gravação.
-      if (pendingSurvey && !isRatingReply) {
+      if (pendingSurvey && (!isRatingReply || !surveyWithinWindow)) {
         await db.from("whatsapp_service_sessions").update({ survey_status: "skipped", updated_at: new Date().toISOString() }).eq("id", pendingSurvey.id).in("survey_status", ["sent", "pending"]);
       }
       const { data: activeCycle, error: activeCycleError } = await db.from("whatsapp_service_sessions")
@@ -534,10 +565,39 @@ Deno.serve(async (req: Request) => {
             method: "POST",
             headers: { "Content-Type": "application/json", "X-Api-Key": apiKey },
             body: JSON.stringify({ session, chatId: effectiveWaChatId, text }),
+            signal: AbortSignal.timeout(15_000),
           });
           if (!response.ok) throw new Error(`WAHA sendText HTTP ${response.status}: ${(await response.text()).slice(0, 400)}`);
           return await response.json().catch(() => ({}));
         };
+
+        // Persistir a sessão ANTES de enviar: se o envio falhar, o estado já está
+        // gravado e o erro sobe (500), em vez de menu enviado sem sessão (ou vice-versa).
+        const startMenu = async () => {
+          const { error: menuSessionError } = await db.from("whatsapp_flow_sessions").upsert({
+            flow_id: flow.id, instance_id: instance.id, chat_id: chatId, wa_chat_id: effectiveWaChatId,
+            status: "awaiting_choice", selected_option_key: null, target_label: null, assigned_to: null,
+            last_inbound_message_id: messageId || null,
+            last_interaction_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+          }, { onConflict: "instance_id,chat_id" });
+          if (menuSessionError) throw menuSessionError;
+          await sendAutomaticText(menuText);
+        };
+        // TTL de inatividade: sessão aguardando/pausada/roteada sem atendente há
+        // mais de 30 min não roteia a próxima mensagem sem contexto; recomeça o menu.
+        const FLOW_TTL_MS = 30 * 60 * 1000;
+        const lastFlowInteractionAt = flowSession?.last_interaction_at
+          ? new Date(flowSession.last_interaction_at).getTime() : 0;
+        const flowInactive = !!flowSession && lastFlowInteractionAt > 0 &&
+          Date.now() - lastFlowInteractionAt > FLOW_TTL_MS;
+        if (flowInactive && !assignedTo && flowSession?.status !== "awaiting_choice") {
+          await startMenu();
+          return json({ accepted: true, flow_session_reset: true, menu_resent: true });
+        }
+        if (flowInactive && !assignedTo && flowSession?.status === "awaiting_choice") {
+          await startMenu();
+          return json({ accepted: true, flow_session_expired: true, menu_resent: true });
+        }
 
         // Atendimento novo após encerramento: reinicia o menu, mesmo que a sessão
         // anterior tenha sido roteada para um atendente. A nova escolha volta a
@@ -569,12 +629,7 @@ Deno.serve(async (req: Request) => {
             last_interaction_at: new Date().toISOString(),
           }).eq("id", flowSession.id);
         } else if (!flowSession && !assignedTo) {
-          await sendAutomaticText(menuText);
-          await db.from("whatsapp_flow_sessions").upsert({
-            flow_id: flow.id, instance_id: instance.id, chat_id: chatId, wa_chat_id: waChatId,
-            status: "awaiting_choice", last_inbound_message_id: messageId || null,
-            last_interaction_at: new Date().toISOString(), updated_at: new Date().toISOString(),
-          }, { onConflict: "instance_id,chat_id" });
+          await startMenu();
         } else if (flowSession?.status === "awaiting_choice" && !assignedTo) {
           const normalized = body.trim().toLocaleLowerCase("pt-BR");
           const options = Array.isArray(flow.options) ? flow.options : [];
@@ -585,36 +640,47 @@ Deno.serve(async (req: Request) => {
               || normalized === `${key}.` || normalized === `${key}-` || normalized === `${key} —`;
           });
           if (!option) {
-            // Reexibe somente o menu, sem mensagem de erro adicional. Limita respostas
-            // automáticas para não inundar o cliente se ele enviar várias mensagens inválidas.
+            // Contador de inválidas guardado em selected_option_key ("invalid:N")
+            // enquanto aguarda escolha; teto de 3 com handoff para humano, para
+            // auto-reply do outro lado não receber menu para sempre.
             const now = new Date();
-            const lastInvalidReplyAt = flowSession.last_invalid_reply_at
-              ? new Date(flowSession.last_invalid_reply_at).getTime()
-              : 0;
-            const shouldResendMenu = !Number.isFinite(lastInvalidReplyAt)
-              || lastInvalidReplyAt <= 0
-              || now.getTime() - lastInvalidReplyAt >= 30_000;
-            if (shouldResendMenu) {
-              await sendAutomaticText(menuText);
+            const previousInvalid = /^invalid:(\d+)$/.exec(str(flowSession.selected_option_key));
+            const invalidCount = (previousInvalid ? Number(previousInvalid[1]) : 0) + 1;
+            const lastInteractionMs = flowSession.last_interaction_at
+              ? new Date(flowSession.last_interaction_at).getTime() : 0;
+            const shouldResendMenu = !lastInteractionMs || now.getTime() - lastInteractionMs >= 30_000;
+            if (invalidCount >= 3) {
+              const { error: handoffError } = await db.from("whatsapp_flow_sessions").update({
+                flow_id: flow.id, status: "paused", selected_option_key: null,
+                last_inbound_message_id: messageId || null,
+                last_interaction_at: now.toISOString(), updated_at: now.toISOString(),
+              }).eq("id", flowSession.id);
+              if (handoffError) throw handoffError;
+              const handoffText = str(flow.fallback_message).trim() ||
+                "Não consegui identificar a opção. Vou te passar para um atendente, aguarde um momento. 🙏";
+              await sendAutomaticText(handoffText);
+              return json({ accepted: true, flow_handoff: true, invalid_count: invalidCount });
             }
-            await db.from("whatsapp_flow_sessions").update({
+            const { error: invalidUpdateError } = await db.from("whatsapp_flow_sessions").update({
               flow_id: flow.id,
+              selected_option_key: `invalid:${invalidCount}`,
               last_inbound_message_id: messageId || null,
-              last_invalid_reply_at: shouldResendMenu ? now.toISOString() : flowSession.last_invalid_reply_at,
               last_interaction_at: now.toISOString(),
               updated_at: now.toISOString(),
             }).eq("id", flowSession.id);
+            if (invalidUpdateError) throw invalidUpdateError;
+            if (shouldResendMenu) await sendAutomaticText(menuText);
           } else {
             const targetUserId = str(option?.target_user_id) || null;
             const targetLabel = str(option?.target_label).trim() || str(option?.label).trim();
             const reply = str(option?.reply_message).trim() || `Certo! Seu atendimento será direcionado para ${targetLabel}.`;
-            await sendAutomaticText(reply);
-            await db.from("whatsapp_flow_sessions").update({
+            const { error: routedError } = await db.from("whatsapp_flow_sessions").update({
               flow_id: flow.id, status: "routed", selected_option_key: str(option?.key),
               target_label: targetLabel, assigned_to: targetUserId,
               last_inbound_message_id: messageId || null,
               last_interaction_at: new Date().toISOString(), updated_at: new Date().toISOString(),
             }).eq("id", flowSession.id);
+            if (routedError) throw routedError;
             if (targetUserId) {
               await db.from("whatsapp_chats").update({ assigned_to: targetUserId, updated_at: new Date().toISOString() }).eq("id", chatId);
               await db.from("whatsapp_chat_assignment_history").insert({
@@ -627,11 +693,13 @@ Deno.serve(async (req: Request) => {
                 chat_id: chatId, created_by: instance.owner_id,
               });
             }
+            await sendAutomaticText(reply);
           }
         }
       }
     } catch (automationError) {
       console.error("[waha-webhook] WhatsApp flow automation failed", automationError);
+      return json({ error: "Falha na automação do fluxo de atendimento." }, 500);
     }
   }
   return json({ accepted: true });
