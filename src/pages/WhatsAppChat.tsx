@@ -296,6 +296,9 @@ const renderRichText = (text: string, onNumberClick?: (num: string) => void) => 
 
 const WhatsAppChat = () => {
   const [clipboardFiles, setClipboardFiles] = useState<File[]>([]);
+  // Arquivos colados pertencem à conversa onde foram colados: trocar de
+  // conversa descarta a seleção para não enviar ao destinatário errado.
+  const [clipboardChatId, setClipboardChatId] = useState<string | null>(null);
   const [clipboardMediaType, setClipboardMediaType] = useState<'image' | 'video' | 'document'>('image');
   const clipboardPreviewUrls = useMemo(() => clipboardFiles.map(file => URL.createObjectURL(file)), [clipboardFiles]);
   useEffect(() => () => clipboardPreviewUrls.forEach(url => URL.revokeObjectURL(url)), [clipboardPreviewUrls]);
@@ -355,6 +358,8 @@ const WhatsAppChat = () => {
   const [text, setText] = useState('');
   const [search, setSearch] = useState('');
   const [replyingTo, setReplyingTo] = useState<Message | null>(null);
+  // A citação só vale na conversa de origem; ao trocar de conversa ela é limpa.
+  const [replyingToChatId, setReplyingToChatId] = useState<string | null>(null);
   const [messageDetails, setMessageDetails] = useState<Message | null>(null);
   const [pdfPreviewMessage, setPdfPreviewMessage] = useState<Message | null>(null);
 
@@ -515,6 +520,10 @@ const WhatsAppChat = () => {
   const remoteSyncInFlightRef = useRef<Set<string>>(new Set());
   // O bloqueio por ref é síncrono: evita envios duplicados por duplo clique/Enter rápido.
   const sendInFlightRef = useRef(false);
+  // Trava síncrona da nova conversa: Enter repetido não duplica o envio.
+  const startingChatRef = useRef(false);
+  // Reconciliação que troca a conversa aberta só pode acontecer na carga inicial.
+  const chatsInitialLoadDoneRef = useRef(false);
   const draftRestorePending = useRef(false);
   const activeDraftKey = useRef('');
   const profilePicFetched = useRef<Set<string>>(new Set());
@@ -560,25 +569,26 @@ const WhatsAppChat = () => {
 
   // Carrega fotos dos contatos compartilhados quando a WAHA disponibiliza a foto de perfil.
   useEffect(() => {
-    if (!instanceId) return;
+    const picInstanceId = selected?.instance_id || instanceId;
+    if (!picInstanceId) return;
     const contacts = messages.map(message => parseSharedContact(message.text))
       .filter((contact): contact is { name: string; phone: string; digits: string } => !!contact?.digits)
       .slice(-12);
     for (const contact of contacts) {
       const digits = contact.digits;
-      const cacheKey = instanceId + ':' + digits;
+      const cacheKey = picInstanceId + ':' + digits;
       if (sharedContactPhotoFetched.current.has(cacheKey)) continue;
       sharedContactPhotoFetched.current.add(cacheKey);
       let phone = digits;
       if (phone.length <= 11 && !phone.startsWith('55')) phone = '55' + phone;
-      void waha.getProfilePic(instanceId, phone + '@c.us').then((result: any) => {
+      void waha.getProfilePic(picInstanceId, phone + '@c.us').then((result: any) => {
         const url = typeof result?.url === 'string' ? result.url : '';
         if (url) setSharedContactPhotos(previous => ({ ...previous, [digits]: url }));
       }).catch(() => {
         // Foto opcional: mantém o avatar com iniciais se a WAHA não retornar imagem.
       });
     }
-  }, [messages, instanceId]);
+  }, [messages, instanceId, selected?.instance_id]);
 
   // Paste handler for prints/images from clipboard
   useEffect(() => {
@@ -596,6 +606,7 @@ const WhatsAppChat = () => {
       
       if (files.length > 0) {
         setClipboardMediaType('image');
+        setClipboardChatId(selected.id);
         setClipboardFiles(prev => [...prev, ...files]);
       }
     };
@@ -605,18 +616,26 @@ const WhatsAppChat = () => {
   }, [selected]);
 
   const handleSendPaste = async () => {
-    if (clipboardFiles.length === 0 || !selected || !instanceId || !user || uploading) return;
+    if (clipboardFiles.length === 0 || !selected || !user || uploading) return;
+    // Arquivo colado em outra conversa nunca é enviado nesta.
+    if (clipboardChatId && clipboardChatId !== selected.id) {
+      setClipboardFiles([]); setClipboardChatId(null);
+      toast({ title: 'Arquivos descartados', description: 'Os arquivos foram colados em outra conversa.', variant: 'destructive' });
+      return;
+    }
+    const originChat = selected;
     setUploading(true); let sent = 0;
     try {
+      const sendInstanceId = conversationInstanceId(originChat);
       for (const file of clipboardFiles) {
         if (file.size > 25 * 1024 * 1024) { toast({ title: 'Arquivo muito grande', description: file.name + ': limite de 25 MB.', variant: 'destructive' }); continue; }
         const url = await uploadMedia(file, file.name || 'arquivo', user.id);
         const type = file.type.startsWith('image/') ? 'image' : file.type.startsWith('video/') ? 'video' : clipboardMediaType;
-        await waha.sendMedia(instanceId, selected.wa_chat_id || selected.contact_number, url, type, sent === 0 ? (text.trim() || undefined) : undefined, file.type || 'application/octet-stream', file.name || 'arquivo');
-        sent += 1; setClipboardFiles(prev => prev.filter(item => item !== file)); await touchLeadInteraction(selected);
+        await waha.sendMedia(sendInstanceId, originChat.wa_chat_id || originChat.contact_number, url, type, sent === 0 ? (text.trim() || undefined) : undefined, file.type || 'application/octet-stream', file.name || 'arquivo', `crm-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
+        sent += 1; setClipboardFiles(prev => prev.filter(item => item !== file)); await touchLeadInteraction(originChat);
       }
-      if (sent > 0) { setText(''); loadMessages(selected.id); loadChats(); toast({ title: sent === 1 ? 'Arquivo enviado' : sent + ' arquivos enviados' }); }
-      if (sent === 0) setClipboardFiles([]);
+      if (sent > 0) { if (selectedRef.current?.id === originChat.id) setText(''); setClipboardChatId(null); loadMessages(originChat.id); loadChats(); toast({ title: sent === 1 ? 'Arquivo enviado' : sent + ' arquivos enviados' }); }
+      if (sent === 0) { setClipboardFiles([]); setClipboardChatId(null); }
     } catch (err: any) { toast({ title: sent ? 'Envio parcial' : 'Falha ao enviar arquivos', description: err.message, variant: 'destructive' }); }
     finally { setUploading(false); }
   };
@@ -629,25 +648,50 @@ const WhatsAppChat = () => {
   useEffect(() => { selectedRef.current = selected; }, [selected]);
   useEffect(() => { messagesRef.current = messages; }, [messages]);
 
-  // Restaura a conversa e o texto não enviado por usuário, instância e conversa.
+  // A instância correta de qualquer operação é a da conversa aberta, nunca a
+  // instância global da caixa: ao espiar conversa de outro chip, enviar pelo
+  // global mandaria a mensagem pelo número errado.
+  const conversationInstanceId = (chat: Chat | null | undefined): string => {
+    const id = chat?.instance_id || '';
+    if (!id) throw new Error('Não foi possível identificar o chip desta conversa. Reabra a conversa e tente de novo.');
+    return id;
+  };
+
+  // Citação e arquivos colados não atravessam a troca de conversa.
   useEffect(() => {
-    if (!user?.id || !instanceId || !selected?.id) {
+    if (replyingToChatId && replyingToChatId !== selected?.id) {
+      setReplyingTo(null);
+      setReplyingToChatId(null);
+    }
+    if (clipboardChatId && clipboardChatId !== selected?.id) {
+      setClipboardFiles([]);
+      setClipboardChatId(null);
+    }
+  }, [selected?.id, replyingToChatId, clipboardChatId]);
+
+  // Restaura a conversa e o texto não enviado por usuário, instância e conversa.
+  // A chave usa a instância DA CONVERSA (espiar outro chip não mistura rascunhos).
+  useEffect(() => {
+    if (!user?.id || !selected?.id || !selected.instance_id) {
       activeDraftKey.current = '';
       return;
     }
-    const selectionKey = `whatsapp_chat_selected_${user.id}_${instanceId}`;
-    const draftKey = `whatsapp_chat_draft_${user.id}_${instanceId}_${selected.id}`;
+    const selectionKey = `whatsapp_chat_selected_${user.id}_${selected.instance_id}`;
+    const draftKey = `whatsapp_chat_draft_${user.id}_${selected.instance_id}_${selected.id}`;
+    // Chave antiga usava a instância global; lê uma vez para não perder rascunho.
+    const legacyDraftKey = instanceId && instanceId !== selected.instance_id
+      ? `whatsapp_chat_draft_${user.id}_${instanceId}_${selected.id}` : '';
     try {
       localStorage.setItem(selectionKey, selected.id);
       activeDraftKey.current = draftKey;
       draftRestorePending.current = true;
-      setText(localStorage.getItem(draftKey) || '');
+      setText(localStorage.getItem(draftKey) || (legacyDraftKey ? localStorage.getItem(legacyDraftKey) || '' : ''));
     } catch {
       activeDraftKey.current = draftKey;
       draftRestorePending.current = true;
       setText('');
     }
-  }, [selected?.id, instanceId, user?.id]);
+  }, [selected?.id, selected?.instance_id, instanceId, user?.id]);
 
   useEffect(() => {
     if (!activeDraftKey.current || !selected?.id || draftRestorePending.current) {
@@ -678,7 +722,7 @@ const WhatsAppChat = () => {
     (async () => {
       // RLS limits this list to instances owned by or assigned to the current user.
       const { data, error } = await supabase.from('whatsapp_instances')
-        .select('id,name,status').order('created_at');
+        .select('id,name,status').order('created_at').limit(100);
       if (error) {
         console.error('[WhatsApp] Falha ao carregar instâncias:', error);
         return;
@@ -758,7 +802,7 @@ const WhatsAppChat = () => {
         toast({ title: 'Mensagem removida do histórico do CRM' });
         return;
       }
-      if (action === 'reply') { setReplyingTo(message); window.setTimeout(() => inputRef.current?.focus(), 50); return; }
+      if (action === 'reply') { setReplyingTo(message); setReplyingToChatId(message.chat_id || selectedRef.current?.id || null); window.setTimeout(() => inputRef.current?.focus(), 50); return; }
       if (action === 'copy') {
         if (!copyContent) return toast({ title: 'Nada para copiar' });
         await navigator.clipboard.writeText(copyContent);
@@ -843,7 +887,7 @@ const WhatsAppChat = () => {
   // Load quick replies
   useEffect(() => {
     if (!user) return;
-    supabase.from('whatsapp_quick_replies').select('*').then(({ data }) => setQuickReplies((data as QuickReply[]) || []));
+    supabase.from('whatsapp_quick_replies').select('*').order('created_at').limit(200).then(({ data }) => setQuickReplies((data as QuickReply[]) || []));
   }, [user]);
 
   // Não lidas por instância: Realtime é prioritário; fallback mais espaçado e com debounce.
@@ -856,7 +900,7 @@ const WhatsAppChat = () => {
       running = true;
       try {
         const { data, error } = await supabase.from('whatsapp_chats')
-          .select('instance_id,unread_count').gt('unread_count', 0);
+          .select('instance_id,unread_count').gt('unread_count', 0).order('last_message_at', { ascending: false }).limit(1000);
         if (error) throw error;
         const map: Record<string, number> = {};
         (data as { instance_id: string; unread_count: number }[] | null)?.forEach(r => {
@@ -943,8 +987,8 @@ const WhatsAppChat = () => {
     if (rawRows.length > 0) {
       const chatIds = rawRows.map(chat => chat.id);
       const [flowResult, serviceResult] = await Promise.all([
-        (supabase as any).from('whatsapp_flow_sessions').select('chat_id,status').in('chat_id', chatIds),
-        (supabase as any).from('whatsapp_service_sessions').select('chat_id,started_at,closed_at').in('chat_id', chatIds),
+        (supabase as any).from('whatsapp_flow_sessions').select('chat_id,status').in('chat_id', chatIds).limit(500),
+        (supabase as any).from('whatsapp_service_sessions').select('chat_id,started_at,closed_at').in('chat_id', chatIds).limit(500),
       ]);
       if (loadSequence !== chatsLoadSequenceRef.current) return;
       if (flowResult.error || serviceResult.error) {
@@ -1010,20 +1054,36 @@ const WhatsAppChat = () => {
       catch { /* cache é auxiliar; Supabase permanece como fonte oficial */ }
     }
     // Ao trocar de instância, nunca manter a conversa da instância anterior aberta.
+    // Recargas (realtime/poll) NUNCA arrancam o usuário da conversa aberta:
+    // trocar a seleção só é permitido na carga inicial ou quando o usuário
+    // troca de instância manualmente (conversa fora das instâncias visíveis).
     const cur = selectedRef.current;
+    const isInitialLoad = !chatsInitialLoadDoneRef.current;
+    chatsInitialLoadDoneRef.current = true;
     if (cur && (inboxAllInstances ? visibleInstanceIds.includes(cur.instance_id) : cur.instance_id === instanceId)) {
       const fresh = list.find(c => c.id === cur.id)
         || (!cur.is_group ? list.find(c => !c.is_group && c.instance_id === cur.instance_id &&
           canonicalWhatsAppPhone(c.contact_number || '') === canonicalWhatsAppPhone(cur.contact_number || '')) : undefined);
       if (fresh) {
+        if (fresh.id !== cur.id && user?.id) {
+          // O registro deduplicado mudou de id: migra o rascunho para não órfão.
+          try {
+            const oldKey = `whatsapp_chat_draft_${user.id}_${cur.instance_id}_${cur.id}`;
+            const newKey = `whatsapp_chat_draft_${user.id}_${fresh.instance_id}_${fresh.id}`;
+            const draft = localStorage.getItem(oldKey);
+            if (draft && !localStorage.getItem(newKey)) localStorage.setItem(newKey, draft);
+            localStorage.removeItem(oldKey);
+          } catch { /* rascunho é auxiliar */ }
+        }
         setSelected(prev => prev && prev.id === fresh.id ? { ...prev, ...fresh } : fresh);
-        if (inboxAllInstances && fresh.instance_id !== instanceId) setInstanceId(fresh.instance_id);
       }
-      else {
+      else if (isInitialLoad) {
         const fallbackChat = list[0] || null;
         setSelected(fallbackChat);
         if (fallbackChat) setInstanceId(fallbackChat.instance_id);
       }
+      // Recarga sem a conversa na lista (arquivada, fora do limite, dedupe):
+      // mantém a conversa aberta como está.
     } else {
       let savedChatId = '';
       try { savedChatId = user?.id ? localStorage.getItem(`whatsapp_chat_selected_${user.id}_${instanceId}`) || '' : ''; } catch { /* armazenamento indisponível */ }
@@ -1141,6 +1201,17 @@ const WhatsAppChat = () => {
   // Sincroniza a conversa com o funil SPC: resolve vínculos antigos pelo telefone
   // quando houver exatamente um lead correspondente, registra a interação e move
   // somente leads novos para "em_negociacao" (sem reabrir vendas/perdas/retornos).
+  // Busca leads por telefone COM filtro no servidor (nunca baixar a tabela
+  // inteira): ilike nos últimos dígitos reduz os candidatos e o filtro exato
+  // continua no cliente. Limite explícito evita truncamento silencioso.
+  const queryLeadsByPhone = async (digits: string, columns: string) => {
+    const last8 = digits.slice(-8);
+    const last4 = digits.slice(-4);
+    return supabase.from('leads').select(columns)
+      .or(`phone.ilike.%${last8}%,whatsapp.ilike.%${last8}%,phone.ilike.%${last4},whatsapp.ilike.%${last4}`)
+      .order('created_at', { ascending: false }).limit(100);
+  };
+
   const touchLeadInteraction = useCallback(async (chat: Chat | null | undefined, timestamp?: string) => {
     if (!chat) return;
     const parsed = timestamp ? new Date(timestamp) : new Date();
@@ -1158,8 +1229,7 @@ const WhatsAppChat = () => {
     if (!leadId) {
       const contactPhone = normalizeLeadPhone(chat.contact_number || '');
       if (contactPhone.length < 10 || chat.is_group) return;
-      const { data: leads, error: lookupError } = await supabase.from('leads')
-        .select('id,phone,whatsapp,status,funnel');
+      const { data: leads, error: lookupError } = await queryLeadsByPhone(contactPhone, 'id,phone,whatsapp,status,funnel');
       if (lookupError) {
         console.warn('[WhatsApp] Não foi possível localizar lead para sincronização:', lookupError.message);
         return;
@@ -1285,10 +1355,13 @@ const WhatsAppChat = () => {
         return (Number.isFinite(at) ? at : 0) - (Number.isFinite(bt) ? bt : 0) || String(a.id).localeCompare(String(b.id));
       });
     // Mantém a última lista já resolvida em memória e no navegador para reabrir instantaneamente.
-    const cacheKey = `${user?.id || 'anonymous'}:${instanceId}:${chatId}`;
-    messagesCacheRef.current.set(cacheKey, merged);
+    // Chave pela instância da conversa; bolha otimista 'temp-' nunca vai ao cache.
+    const cacheInstanceId = selected?.instance_id || instanceId;
+    const persistable = merged.filter(message => !message.id.startsWith('temp-'));
+    const cacheKey = `${user?.id || 'anonymous'}:${cacheInstanceId}:${chatId}`;
+    messagesCacheRef.current.set(cacheKey, persistable);
     try {
-      if (user?.id) localStorage.setItem(`whatsapp_messages_cache_${user.id}_${instanceId}_${chatId}`, JSON.stringify(merged));
+      if (user?.id) localStorage.setItem(`whatsapp_messages_cache_${user.id}_${cacheInstanceId}_${chatId}`, JSON.stringify(persistable));
     } catch { /* quota/armazenamento indisponível: cache em memória continua ativo */ }
     const changed = previous.length !== merged.length || previous.some((message, index) => {
       const next = merged[index];
@@ -1331,7 +1404,8 @@ const WhatsAppChat = () => {
             const updated = messagesRef.current.map(item => item.id === message.id ? { ...item, media_url: result.url } : item);
             messagesRef.current = updated;
             setMessages(current => current.map(item => item.id === message.id ? { ...item, media_url: result.url } : item));
-            messagesCacheRef.current.set(`${user?.id || 'anonymous'}:${instanceId}:${chatId}`, updated);
+            messagesCacheRef.current.set(`${user?.id || 'anonymous'}:${selected.instance_id}:${chatId}`,
+              updated.filter(item => !item.id.startsWith('temp-')));
           } catch (error) {
             console.warn('[WhatsApp] Falha ao recuperar anexo em segundo plano:', message.id, error);
           }
@@ -1349,14 +1423,17 @@ const WhatsAppChat = () => {
     if (!selected) return;
     const chatId = selected.id;
     // Reaproveita o histórico anterior antes de consultar Supabase/WAHA.
-    const cacheKey = `${user?.id || 'anonymous'}:${instanceId}:${chatId}`;
+    // Chave pela instância da conversa; 'temp-' gravado por versões antigas é descartado.
+    const cacheInstanceId = selected.instance_id || instanceId;
+    const cacheKey = `${user?.id || 'anonymous'}:${cacheInstanceId}:${chatId}`;
     let cached = messagesCacheRef.current.get(cacheKey);
     if (!cached?.length && user?.id) {
       try {
-        const saved = localStorage.getItem(`whatsapp_messages_cache_${user.id}_${instanceId}_${chatId}`);
+        const saved = localStorage.getItem(`whatsapp_messages_cache_${user.id}_${cacheInstanceId}_${chatId}`)
+          || (instanceId !== cacheInstanceId ? localStorage.getItem(`whatsapp_messages_cache_${user.id}_${instanceId}_${chatId}`) : null);
         if (saved) {
           const parsed = JSON.parse(saved);
-          if (Array.isArray(parsed)) cached = deduplicateMessages(parsed as Message[]);
+          if (Array.isArray(parsed)) cached = deduplicateMessages((parsed as Message[]).filter(m => !m.id.startsWith('temp-')));
         }
       } catch { /* cache inválido: será reconstruído pelo banco */ }
     }
@@ -1379,9 +1456,10 @@ const WhatsAppChat = () => {
     void hydrateConversation();
 
     // Foto de perfil: apenas 1 GET por conversa (Ryze /api/profile/getAccount)
-    if (!selected.avatar_url && instanceId && !profilePicFetched.current.has(chatId)) {
+    if (!selected.avatar_url && selected.instance_id && !profilePicFetched.current.has(chatId)) {
       profilePicFetched.current.add(chatId);
-      waha.getProfilePic(instanceId, selected.wa_chat_id)
+      const picInstanceId = selected.instance_id;
+      waha.getProfilePic(picInstanceId, selected.wa_chat_id)
         .then(async (res: any) => {
           // O proxy WAHA retorna a foto no campo "url"; aceitar aliases antigos também.
           const url = res?.avatar_url || res?.url || res?.profilePictureUrl;
@@ -1389,7 +1467,7 @@ const WhatsAppChat = () => {
           setChats(prev => prev.map(c => c.id === chatId ? { ...c, avatar_url: url } : c));
           setSelected(prev => prev && prev.id === chatId ? { ...prev, avatar_url: url } : prev);
           const { error } = await supabase.from('whatsapp_chats').update({ avatar_url: url })
-            .eq('id', chatId).eq('instance_id', instanceId);
+            .eq('id', chatId).eq('instance_id', picInstanceId);
           if (error) console.warn('[WhatsApp] Foto carregada, mas não foi possível persistir:', error.message);
         })
         .catch(err => console.warn('[WhatsApp] Falha ao buscar foto de perfil:', err?.message));
@@ -1422,9 +1500,9 @@ const WhatsAppChat = () => {
       if (previous?.media_url && isReusableSignedChatMediaUrl(previous.media_url)) {
         return { ...message, media_url: previous.media_url };
       }
-      if (!instanceId) return message;
+      if (!selected.instance_id) return message;
       try {
-        const resolved = await waha.resolveMedia(instanceId, message.id);
+        const resolved = await waha.resolveMedia(selected.instance_id, message.id);
         return typeof resolved?.url === 'string' && resolved.url
           ? { ...message, media_url: resolved.url }
           : message;
@@ -1523,59 +1601,86 @@ const WhatsAppChat = () => {
   }, [selected?.id, loadMessages, instanceId, touchLeadInteraction]);
 
   // Persiste atualizações em tempo real no cache correto, sem associar mensagens ao chat errado.
+  // Bolha otimista 'temp-' nunca é persistida: viraria "pendente" permanente ao reabrir.
   useEffect(() => {
     if (!selected?.id || messagesChatIdRef.current !== selected.id) return;
-    const cacheKey = `${user?.id || 'anonymous'}:${instanceId}:${selected.id}`;
-    const currentMessages = messagesRef.current;
+    const cacheInstanceId = selected.instance_id || instanceId;
+    const cacheKey = `${user?.id || 'anonymous'}:${cacheInstanceId}:${selected.id}`;
+    const currentMessages = messagesRef.current.filter(message => !message.id.startsWith('temp-'));
     messagesCacheRef.current.set(cacheKey, currentMessages);
     try {
-      if (user?.id) localStorage.setItem(`whatsapp_messages_cache_${user.id}_${instanceId}_${selected.id}`, JSON.stringify(currentMessages));
+      if (user?.id) localStorage.setItem(`whatsapp_messages_cache_${user.id}_${cacheInstanceId}_${selected.id}`, JSON.stringify(currentMessages));
     } catch { /* cache em memória permanece disponível */ }
-  }, [messages, selected?.id, instanceId, user?.id]);
+  }, [messages, selected?.id, selected?.instance_id, instanceId, user?.id]);
 
   const handleSend = async () => {
-    if (!text.trim() || !selected || !instanceId || sendInFlightRef.current) return;
+    if (!text.trim() || !selected || sendInFlightRef.current) return;
+    // Congela a conversa de origem: trocar de conversa durante o envio não
+    // pode mudar destinatário, chip, citação nem o rascunho restaurado.
+    const originChat = selected;
+    const originReply = replyingToChatId === originChat.id ? replyingTo : null;
+    let sendInstanceId: string;
+    try {
+      sendInstanceId = conversationInstanceId(originChat);
+    } catch (e: any) {
+      toast({ title: 'Falha ao enviar', description: e.message, variant: 'destructive' });
+      return;
+    }
     sendInFlightRef.current = true;
     const msg = text.trim();
     setText('');
     // Envio otimista: a mensagem aparece na hora e é reconciliada pelo realtime
     const tempId = `temp-${Date.now()}`;
     setMessages(prev => [...prev, {
-      id: tempId, chat_id: selected.id, from_me: true, text: msg,
-      message_type: 'text', status: 'pending', timestamp: new Date().toISOString(), media_url: null, reply_to: replyingTo?.wa_message_id || null,
+      id: tempId, chat_id: originChat.id, from_me: true, text: msg,
+      message_type: 'text', status: 'pending', timestamp: new Date().toISOString(), media_url: null, reply_to: originReply?.wa_message_id || null,
     }]);
     requestAnimationFrame(() => scrollToBottom(false));
     window.setTimeout(() => scrollToBottom(false), 80);
     try {
-      if (!selected.assigned_to && user) {
-        const { error: assignError } = await (supabase as any).rpc('take_over_whatsapp_chat', { p_chat_id: selected.id });
+      if (!originChat.assigned_to && user) {
+        const { error: assignError } = await (supabase as any).rpc('take_over_whatsapp_chat', { p_chat_id: originChat.id });
         if (assignError) throw assignError;
-        setSelected(prev => prev?.id === selected.id ? { ...prev, assigned_to: user.id } : prev);
-        setChats(prev => prev.map(chat => chat.id === selected.id ? { ...chat, assigned_to: user.id } : chat));
+        setSelected(prev => prev?.id === originChat.id ? { ...prev, assigned_to: user.id } : prev);
+        setChats(prev => prev.map(chat => chat.id === originChat.id ? { ...chat, assigned_to: user.id } : chat));
       }
-      await waha.sendText(instanceId, selected.wa_chat_id || selected.contact_number, msg, replyingTo?.wa_message_id || undefined);
+      await waha.sendText(sendInstanceId, originChat.wa_chat_id || originChat.contact_number, msg,
+        originReply?.wa_message_id || undefined,
+        `crm-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
       const sentAt = new Date().toISOString();
       // Não deixa a atualização auxiliar do lead atrasar a confirmação visual do envio.
-      void touchLeadInteraction(selected);
+      void touchLeadInteraction(originChat);
       // A Edge Function grava a mensagem antes de responder. Descarte o balão
       // temporário e carregue a linha canônica pelo banco: comparar apenas texto
       // e horário falha quando a resposta da WAHA chega atrasada, deixando uma
       // cópia temporária ao lado da mensagem persistida.
       messagesRef.current = messagesRef.current.filter(m => m.id !== tempId);
       setMessages(prev => prev.filter(m => m.id !== tempId));
-      await loadMessages(selected.id, true);
-      setChats(prev => prev.map(chat => chat.id === selected.id
+      // Erro de recarga NÃO é erro de envio: a mensagem já foi entregue.
+      try {
+        await loadMessages(originChat.id, true);
+      } catch (reloadError) {
+        console.warn('[WhatsApp] Mensagem enviada, mas a recarga falhou:', reloadError);
+      }
+      setChats(prev => prev.map(chat => chat.id === originChat.id
         ? { ...chat, last_message: msg, last_message_at: sentAt }
         : chat).sort((a, b) => {
           if (!!a.is_pinned !== !!b.is_pinned) return a.is_pinned ? -1 : 1;
           return new Date(b.last_message_at || 0).getTime() - new Date(a.last_message_at || 0).getTime();
         }));
-      setSelected(prev => prev?.id === selected.id ? { ...prev, last_message: msg, last_message_at: sentAt } : prev);
-      setReplyingTo(null);
+      setSelected(prev => prev?.id === originChat.id ? { ...prev, last_message: msg, last_message_at: sentAt } : prev);
+      if (replyingToChatId === originChat.id) { setReplyingTo(null); setReplyingToChatId(null); }
 
     } catch (e: any) {
       setMessages(prev => prev.filter(m => m.id !== tempId));
-      setText(msg);
+      // Só devolve o texto ao campo se a conversa aberta ainda for a de origem;
+      // senão grava no rascunho da origem, sem sobrescrever o da conversa atual.
+      if (selectedRef.current?.id === originChat.id) {
+        setText(msg);
+      } else if (user?.id) {
+        try { localStorage.setItem(`whatsapp_chat_draft_${user.id}_${originChat.instance_id}_${originChat.id}`, msg); }
+        catch { /* rascunho é auxiliar */ }
+      }
       toast({ title: 'Falha ao enviar', description: e.message, variant: 'destructive' });
     } finally {
       sendInFlightRef.current = false;
@@ -1585,14 +1690,15 @@ const WhatsAppChat = () => {
 
   // Reage pela API oficial da WAHA; a confirmação chega pelo webhook message.reaction.
   const handleReactToMessage = async (message: Message, emoji: string) => {
-    if (!selected || !instanceId || !message.wa_message_id) {
+    if (!selected || !message.wa_message_id) {
       toast({ title: 'Não foi possível reagir', description: 'Esta mensagem não possui identificador remoto.', variant: 'destructive' });
       return;
     }
+    const originChat = selected;
     try {
-      await waha.sendReaction(instanceId, message.id, emoji);
+      await waha.sendReaction(conversationInstanceId(originChat), message.id, emoji);
       toast({ title: 'Reação enviada', description: emoji });
-      void loadMessages(selected.id, true);
+      void loadMessages(originChat.id, true);
     } catch (error: any) {
       toast({ title: 'Falha ao reagir à mensagem', description: error?.message || 'Tente novamente.', variant: 'destructive' });
     }
@@ -1617,18 +1723,22 @@ const WhatsAppChat = () => {
   // ── Anexos (arquivo, foto, vídeo, câmera) ───────────────
   const handleFilePicked = (e: React.ChangeEvent<HTMLInputElement>, mediaType: 'image' | 'video' | 'document' | 'audio') => {
     const files = Array.from(e.target.files || []); e.target.value = '';
-    if (!files.length || !selected || !instanceId || !user) return;
+    if (!files.length || !selected || !user) return;
     const allowed = files.filter(file => file.size <= 25 * 1024 * 1024);
     const rejected = files.length - allowed.length;
     if (rejected) toast({ title: 'Alguns arquivos são muito grandes', description: rejected + ' arquivo(s) excedem o limite de 25 MB.', variant: 'destructive' });
     if (!allowed.length) return;
     setClipboardMediaType(mediaType === 'image' || mediaType === 'video' ? mediaType : 'document');
+    setClipboardChatId(selected.id);
     setClipboardFiles(prev => [...prev, ...allowed]);
   };
 
   // ── Gravação de áudio ───────────────────────────────────
   const startRecording = async () => {
-    if (!selected || !instanceId) return;
+    if (!selected) return;
+    // Congela a conversa/chip de origem: trocar de conversa gravando não
+    // pode mandar o áudio para outro contato ou por outro número.
+    const originChat = selected;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const mime = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : 'audio/mp4';
@@ -1651,9 +1761,9 @@ const WhatsAppChat = () => {
         try {
           const ext = mime.includes('webm') ? 'webm' : 'm4a';
           const url = await uploadMedia(blob, `audio.${ext}`, user!.id);
-          await waha.sendMedia(instanceId, selected.wa_chat_id || selected.contact_number, url, 'audio', undefined, mime, `audio.${ext}`);
-        await touchLeadInteraction(selected);
-          loadMessages(selected.id);
+          await waha.sendMedia(conversationInstanceId(originChat), originChat.wa_chat_id || originChat.contact_number, url, 'audio', undefined, mime, `audio.${ext}`, `crm-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
+        await touchLeadInteraction(originChat);
+          loadMessages(originChat.id);
           loadChats();
         } catch (err: any) {
           toast({ title: 'Falha ao enviar áudio', description: err.message, variant: 'destructive' });
@@ -1705,6 +1815,9 @@ const WhatsAppChat = () => {
 
   // ── Nova conversa ───────────────────────────────────────
   const handleStartNewChat = async () => {
+    // Trava síncrona ANTES de qualquer await: Enter repetido ou clique duplo
+    // não pode duplicar o loop de envio/encaminhamento.
+    if (startingChatRef.current) return;
     const digits = collapseRepeatedPhoneDigits(newChatNumber);
     if (!digits || !newChatInstanceId) return;
     const targetInstance = instances.find((item) => item.id === newChatInstanceId);
@@ -1712,11 +1825,12 @@ const WhatsAppChat = () => {
       toast({ title: 'Instância indisponível', description: 'Selecione uma instância conectada para iniciar a conversa.', variant: 'destructive' });
       return;
     }
+    startingChatRef.current = true;
+    setStartingChat(true);
     const number = digits.length <= 11 ? `55${digits}` : digits;
     const contactName = newChatName.trim();
-    if (contactName) await saveNewChatContact();
-    setStartingChat(true);
     try {
+      if (contactName) await saveNewChatContact();
       if (forwardMessages.length > 0) {
         for (const item of forwardMessages) {
           if (item.media_url) {
@@ -1733,14 +1847,14 @@ const WhatsAppChat = () => {
               item.media_filename || (item.media_mime?.startsWith('image/') ? 'imagem' : 'arquivo')
             );
           } else if (item.text?.trim()) {
-            await waha.sendText(newChatInstanceId, number, item.text.trim());
+            await waha.sendText(newChatInstanceId, number, item.text.trim(), undefined, `crm-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
           }
         }
         if (newChatMessage.trim()) {
-          await waha.sendText(newChatInstanceId, number, newChatMessage.trim());
+          await waha.sendText(newChatInstanceId, number, newChatMessage.trim(), undefined, `crm-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
         }
       } else if (newChatMessage.trim()) {
-        await waha.sendText(newChatInstanceId, number, newChatMessage.trim());
+        await waha.sendText(newChatInstanceId, number, newChatMessage.trim(), undefined, `crm-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
       }
       // O atalho do lead abre esta tela com a busca preenchida pelo telefone.
       // Depois do envio, limpamos a busca para restaurar a caixa de entrada completa,
@@ -1767,7 +1881,7 @@ const WhatsAppChat = () => {
       toast({ title: wasForwarding ? `${forwardMessages.length} mensagem(ns) encaminhada(s)` : newChatMessage.trim() ? 'Mensagem enviada' : 'Conversa aberta' });
     } catch (e: any) {
       toast({ title: 'Falha ao iniciar conversa', description: e.message, variant: 'destructive' });
-    } finally { setStartingChat(false); }
+    } finally { startingChatRef.current = false; setStartingChat(false); }
   };
 
 
@@ -1793,10 +1907,11 @@ const WhatsAppChat = () => {
   };
 
   const handleSyncMessages = async () => {
-    if (!instanceId || !selected) return;
+    if (!selected) return;
+    const originChat = selected;
     try {
-      await waha.getMessages(instanceId, selected.wa_chat_id);
-      loadMessages(selected.id);
+      await waha.getMessages(conversationInstanceId(originChat), originChat.wa_chat_id);
+      loadMessages(originChat.id);
     } catch (e: any) {
       toast({ title: 'Erro', description: e.message, variant: 'destructive' });
     }
@@ -1807,8 +1922,8 @@ const WhatsAppChat = () => {
     let cancelled = false;
     const loadKanbanMetadata = async () => {
       const [stageResult, funnelResult] = await Promise.all([
-        supabase.from('kanban_stages').select('key, label, funnel').order('position'),
-        supabase.from('sectors').select('key, label').order('position'),
+        supabase.from('kanban_stages').select('key, label, funnel').order('position').limit(200),
+        supabase.from('sectors').select('key, label').order('position').limit(100),
       ]);
       if (cancelled) return;
       if (stageResult.error) console.error('[WhatsApp] Falha ao carregar etapas:', stageResult.error.message);
@@ -1871,7 +1986,7 @@ const WhatsAppChat = () => {
     const loadAgentColors = async () => {
       const { data, error } = await (supabase as any)
         .from('whatsapp_agent_preferences')
-        .select('user_id,display_name,color');
+        .select('user_id,display_name,color').limit(200);
       if (error) {
         console.warn('[WhatsApp] Preferências de cor ainda indisponíveis:', error.message);
         return;
@@ -1926,7 +2041,7 @@ const WhatsAppChat = () => {
       }
       const digits = onlyDigits(leadPhone);
       if (digits.length >= 10 && selected) {
-        const { data: existingLeads, error: lookupError } = await supabase.from('leads').select('id,phone,whatsapp,status,funnel,assigned_to');
+        const { data: existingLeads, error: lookupError } = await queryLeadsByPhone(digits, 'id,phone,whatsapp,status,funnel,assigned_to');
         if (lookupError) throw lookupError;
         const matches = (existingLeads || []).filter((lead: any) =>
           [onlyDigits(lead.phone || ''), onlyDigits(lead.whatsapp || '')].filter(Boolean)
@@ -2010,7 +2125,8 @@ const WhatsAppChat = () => {
   };
 
   const handleCloseService = async (sendSurvey: boolean) => {
-    if (!selected || !instanceId || !user || isGroupChat(selected) || closingService) return;
+    if (!selected || !user || isGroupChat(selected) || closingService) return;
+    const originChat = selected;
     setCloseServiceDialogOpen(false);
     setClosingService(true);
     let sessionId: string | null = null;
@@ -2039,11 +2155,11 @@ const WhatsAppChat = () => {
       if (closeError) throw closeError;
       void loadChats();
 
-      const recipient = selected.wa_chat_id || selected.contact_number;
+      const recipient = originChat.wa_chat_id || originChat.contact_number;
       if (!sendSurvey) {
         const closingMessage = 'Agradecemos o seu contato com a Future Soluções! 😊\\n\\nEste atendimento foi encerrado. Se precisar de ajuda novamente, é só nos enviar uma mensagem. Estamos à disposição!';
         try {
-          await waha.sendText(instanceId, recipient, closingMessage);
+          await waha.sendText(conversationInstanceId(originChat), recipient, closingMessage, undefined, `crm-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
           toast({ title: 'Atendimento encerrado', description: 'Mensagem de encerramento enviada sem pesquisa de satisfação.' });
         } catch (sendError: any) {
           toast({ title: 'Atendimento encerrado, mas a mensagem não foi enviada', description: sendError?.message || 'Confira a conexão do WhatsApp e envie a mensagem manualmente.', variant: 'destructive' });
@@ -2053,7 +2169,7 @@ const WhatsAppChat = () => {
 
       const survey = 'Como você avalia o atendimento da Future Soluções? ⭐\\n\\nResponda com uma nota de 1 a 5:\\n1 ⭐ — Muito ruim\\n2 ⭐⭐ — Ruim\\n3 ⭐⭐⭐ — Regular\\n4 ⭐⭐⭐⭐ — Bom\\n5 ⭐⭐⭐⭐⭐ — Excelente';
       try {
-        await waha.sendText(instanceId, recipient, survey);
+        await waha.sendText(conversationInstanceId(originChat), recipient, survey, undefined, `crm-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
         const { error: surveyUpdateError } = await db.from('whatsapp_service_sessions').update({ survey_status: 'sent', survey_sent_at: new Date().toISOString(), updated_at: new Date().toISOString() }).eq('id', sessionId);
         if (surveyUpdateError) throw surveyUpdateError;
         toast({ title: 'Atendimento encerrado', description: 'Pesquisa de satisfação enviada ao cliente.' });
@@ -2136,8 +2252,7 @@ const WhatsAppChat = () => {
 
     // Legacy chats may predate lead_id; link only when the phone matches one unique lead.
     if (!leadId) {
-      const { data: leadsByPhone, error: searchError } = await supabase.from('leads')
-        .select('id,phone,whatsapp,status,funnel');
+      const { data: leadsByPhone, error: searchError } = await queryLeadsByPhone(onlyDigits(selected.contact_number), 'id,phone,whatsapp,status,funnel');
       if (searchError) {
         toast({ title: 'Não foi possível localizar o lead', description: searchError.message, variant: 'destructive' });
         return;
@@ -3158,7 +3273,7 @@ const WhatsAppChat = () => {
                     <p className="text-xs font-semibold text-primary">Respondendo {replyingTo.from_me ? 'sua mensagem' : chatTitle(selected)}</p>
                     <p className="text-xs text-muted-foreground truncate">{replyingTo.text || 'Mídia'}</p>
                   </div>
-                  <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => setReplyingTo(null)} title="Cancelar resposta"><Trash2 size={14} /></Button>
+                  <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => { setReplyingTo(null); setReplyingToChatId(null); }} title="Cancelar resposta"><Trash2 size={14} /></Button>
                 </div>
               )}
               {/* Input Bar - Travada no rodapé */}
@@ -3402,6 +3517,7 @@ const WhatsAppChat = () => {
               <Input
                 className="pl-9"
                 placeholder="Nome ou número"
+                disabled={startingChat}
                 value={newChatSearch}
                 onChange={e => setNewChatSearch(e.target.value)}
               />
@@ -3445,7 +3561,7 @@ const WhatsAppChat = () => {
 
           <div className="space-y-1">
             <Label htmlFor="new-contact-name">Nome</Label>
-            <Input id="new-contact-name" placeholder="Nome do contato" value={newChatName}
+            <Input id="new-contact-name" placeholder="Nome do contato" disabled={startingChat} value={newChatName}
               onChange={e => setNewChatName(e.target.value)} onBlur={() => { void saveNewChatContact(); }} />
           </div>
 
@@ -3453,6 +3569,7 @@ const WhatsAppChat = () => {
             <Label htmlFor="new-number">Número (com DDD)</Label>
             <Input
               id="new-number"
+              disabled={startingChat}
               placeholder="54999999999"
               value={newChatNumber}
               onChange={e => {
@@ -3475,6 +3592,7 @@ const WhatsAppChat = () => {
             <Label htmlFor="new-msg">{forwardMessages.length > 0 ? 'Texto adicional (opcional)' : 'Mensagem'}</Label>
             <Input
               id="new-msg"
+              disabled={startingChat}
               placeholder={forwardMessages.length > 0 ? 'Opcional — as mensagens selecionadas serão encaminhadas' : 'Digite a primeira mensagem'}
               value={newChatMessage}
               onChange={e => setNewChatMessage(e.target.value)}

@@ -1,6 +1,7 @@
 // Consulta de dados fiscais/estaduais (Inscrição Estadual) via CNPJá
 // Docs: https://cnpja.com/api  -> GET https://api.cnpja.com/office/{taxId}?registrations=BR
 import { corsHeaders } from 'npm:@supabase/supabase-js@2/cors';
+import { createClient } from 'npm:@supabase/supabase-js@2';
 
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
@@ -12,6 +13,18 @@ Deno.serve(async (req) => {
     });
 
   try {
+    // Autenticação obrigatória: a consulta usa token pago da CNPJá.
+    // A anon/publishable key do site não basta — precisa de usuário logado.
+    const authHeader = req.headers.get('Authorization') ?? '';
+    if (!authHeader.startsWith('Bearer ')) return json({ ok: false, error: 'Não autenticado. Entre no CRM para consultar.' }, 401);
+    const supabase = createClient(
+      Deno.env.get('SUPABASE_URL')!,
+      Deno.env.get('SUPABASE_ANON_KEY')!,
+      { global: { headers: { Authorization: authHeader } } },
+    );
+    const { data: userData, error: userErr } = await supabase.auth.getUser();
+    if (userErr || !userData?.user) return json({ ok: false, error: 'Sessão inválida. Entre novamente no CRM.' }, 401);
+
     const token = Deno.env.get('CNPJA_API_TOKEN');
     if (!token) return json({ ok: false, error: 'Token da CNPJá não configurado no servidor.' }, 500);
 

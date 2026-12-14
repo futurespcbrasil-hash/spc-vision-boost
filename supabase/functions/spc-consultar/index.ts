@@ -5,6 +5,9 @@
 //  - Produção:    https://api.spcbrasil.com.br/spcconsulta/recurso/consulta/padrao
 // Autenticação: Basic Auth (usuário/senha de WebService — diferente da senha WEB)
 import { corsHeaders } from 'npm:@supabase/supabase-js@2/cors'
+import { createClient } from 'npm:@supabase/supabase-js@2'
+
+const OWNER_EMAIL = 'dalprapf1@gmail.com'
 
 // Mapa tipoConsulta -> codigoProduto (ajustável conforme contrato do cliente)
 const PRODUTO_MAP: Record<string, string> = {
@@ -19,14 +22,51 @@ const PRODUTO_MAP: Record<string, string> = {
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders })
 
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      status,
+    })
+
   try {
+    // Autenticação obrigatória: esta consulta é paga e expõe dado pessoal.
+    // A anon/publishable key do site NÃO basta — é preciso um usuário logado
+    // com acesso ao módulo de consultas SPC (ou gestor/responsável principal).
+    const authHeader = req.headers.get('Authorization') ?? ''
+    if (!authHeader.startsWith('Bearer ')) return json({ error: 'Não autenticado. Entre no CRM para consultar.' }, 401)
+
+    const supabase = createClient(
+      Deno.env.get('SUPABASE_URL')!,
+      Deno.env.get('SUPABASE_ANON_KEY')!,
+      { global: { headers: { Authorization: authHeader } } },
+    )
+    const { data: userData, error: userErr } = await supabase.auth.getUser()
+    if (userErr || !userData?.user) return json({ error: 'Sessão inválida. Entre novamente no CRM.' }, 401)
+    const user = userData.user
+
+    const admin = createClient(
+      Deno.env.get('SUPABASE_URL')!,
+      Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,
+    )
+    const [{ data: roleRows, error: roleErr }, { data: permRow, error: permErr }] = await Promise.all([
+      admin.from('user_roles').select('role').eq('user_id', user.id),
+      admin.from('user_module_permissions').select('can_access')
+        .eq('user_id', user.id).eq('module_key', 'consultas_spc').maybeSingle(),
+    ])
+    if (roleErr || permErr) return json({ error: 'Não foi possível verificar suas permissões. Tente novamente.' }, 500)
+    const isGestor = (roleRows || []).some((row: any) => row.role === 'gestor')
+    const isOwner = user.email?.toLowerCase() === OWNER_EMAIL
+    if (!isOwner && !isGestor && permRow?.can_access !== true) {
+      return json({ error: 'Você não tem acesso ao módulo de Consulta SPC. Peça a liberação a um gestor.' }, 403)
+    }
+
     const body = await req.json().catch(() => ({}))
+    // codigoProduto/codigoInsumoOpcional vindos do cliente são IGNORADOS:
+    // quem define o produto consultado (e o custo) é o servidor.
     const {
       tipoDocumento = 'CPF',
       documento = '',
       tipoConsulta = 'SPC_MAXI',
-      codigoProduto,
-      codigoInsumoOpcional = [],
     } = body ?? {}
 
     const doc = String(documento).replace(/\D/g, '')
@@ -55,14 +95,14 @@ Deno.serve(async (req) => {
         ? 'https://treinamento.spcbrasil.com.br/spcconsulta/recurso/consulta/padrao'
         : 'https://api.spcbrasil.com.br/spcconsulta/recurso/consulta/padrao'
 
-    const produto = codigoProduto || PRODUTO_MAP[tipoConsulta] || '325'
+    const produto = PRODUTO_MAP[tipoConsulta] || '325'
     const tipoConsumidor = (tipoDocumento || '').toUpperCase() === 'CNPJ' ? 'J' : 'F'
 
     const payload = {
       codigoProduto: String(produto),
       tipoConsumidor,
       documentoConsumidor: doc,
-      codigoInsumoOpcional: Array.isArray(codigoInsumoOpcional) ? codigoInsumoOpcional : [],
+      codigoInsumoOpcional: [] as string[],
     }
 
     const authHeader = 'Basic ' + btoa(`${usuario}:${senha}`)
@@ -86,7 +126,8 @@ Deno.serve(async (req) => {
     }
 
     if (!resp.ok) {
-      console.error('SPC error', resp.status, text)
+      // Nunca logar o corpo da resposta: pode conter dados do consultado.
+      console.error('SPC error HTTP', resp.status)
       return new Response(
         JSON.stringify({
           error: `SPC retornou HTTP ${resp.status}`,
@@ -101,7 +142,7 @@ Deno.serve(async (req) => {
       status: 200,
     })
   } catch (e) {
-    console.error('spc-consultar exception', e)
+    console.error('spc-consultar exception', e instanceof Error ? e.message : 'erro desconhecido')
     return new Response(JSON.stringify({ error: String(e) }), {
       headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       status: 500,

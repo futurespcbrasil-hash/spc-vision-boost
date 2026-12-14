@@ -2,6 +2,7 @@ import { SALES_ARGUMENTS } from '@/data/spcData';
 import { Copy, Check, Sparkles, Send, MessageCircle, Mail, MessageSquare, Loader2 } from 'lucide-react';
 import { useState } from 'react';
 import ReactMarkdown from 'react-markdown';
+import { supabase } from '@/integrations/supabase/client';
 
 type CopyType = 'whatsapp' | 'email' | 'conversa';
 
@@ -38,11 +39,17 @@ const Argumentos = () => {
     setAiResult('');
 
     try {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session) {
+        setAiResult('❌ Sessão expirada. Faça login novamente para gerar a copy.');
+        setIsGenerating(false);
+        return;
+      }
       const resp = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/generate-copy`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY}`,
+          Authorization: `Bearer ${session.access_token}`,
         },
         body: JSON.stringify({
           type: copyType,

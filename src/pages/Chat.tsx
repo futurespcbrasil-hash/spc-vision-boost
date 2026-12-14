@@ -49,6 +49,10 @@ const Chat = () => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const draftRestorePending = useRef(false);
+  // Guarda de corrida: só a carga mais recente da conversa aberta pode gravar estado.
+  const loadSequenceRef = useRef(0);
+  const selectedRef = useRef<UserItem | null>(null);
+  useEffect(() => { selectedRef.current = selected; }, [selected]);
   const restoredConversation = useRef(false);
   const activeDraftKey = useRef('');
 
@@ -159,7 +163,9 @@ const Chat = () => {
         .from('chat_messages')
         .select('sender_id')
         .eq('recipient_id', user.id)
-        .eq('read', false);
+        .eq('read', false)
+        .order('created_at', { ascending: false })
+        .limit(1000);
       const counts: Record<string, number> = {};
       (data || []).forEach(m => { counts[m.sender_id] = (counts[m.sender_id] || 0) + 1; });
       setUnread(counts);
@@ -167,43 +173,60 @@ const Chat = () => {
     loadUnread();
   }, [user]);
 
-  // Load messages for selected conversation
+  // Load messages for selected conversation.
+  // Guarda de sequência: trocar de conversa rápido não deixa a resposta antiga
+  // sobrescrever as mensagens, zerar não-lidas da conversa errada nem marcar
+  // como lidas mensagens de quem não está aberto. Histórico limitado às
+  // últimas 200 mensagens (paginação de mensagens antigas ainda não existe).
   useEffect(() => {
     if (!selected || !user) return;
+    const conversationUserId = selected.user_id;
+    const sequence = ++loadSequenceRef.current;
+    const isCurrent = () => sequence === loadSequenceRef.current
+      && selectedRef.current?.user_id === conversationUserId;
     const load = async () => {
       const { data } = await supabase
         .from('chat_messages')
         .select('*')
-        .or(`and(sender_id.eq.${user.id},recipient_id.eq.${selected.user_id}),and(sender_id.eq.${selected.user_id},recipient_id.eq.${user.id})`)
-        .order('created_at', { ascending: true });
-      const hydrated = await Promise.all(((data || []) as Message[]).map(hydrateMessage));
+        .or(`and(sender_id.eq.${user.id},recipient_id.eq.${conversationUserId}),and(sender_id.eq.${conversationUserId},recipient_id.eq.${user.id})`)
+        .order('created_at', { ascending: false })
+        .limit(200);
+      if (!isCurrent()) return;
+      const hydrated = await Promise.all((((data || []) as Message[]).slice().reverse()).map(hydrateMessage));
+      if (!isCurrent()) return;
       setMessages(hydrated);
-      // mark received as read
+      // mark received as read (somente da conversa efetivamente aberta)
       await supabase
         .from('chat_messages')
         .update({ read: true })
-        .eq('sender_id', selected.user_id)
+        .eq('sender_id', conversationUserId)
         .eq('recipient_id', user.id)
         .eq('read', false);
-      setUnread(u => ({ ...u, [selected.user_id]: 0 }));
+      if (!isCurrent()) return;
+      setUnread(u => ({ ...u, [conversationUserId]: 0 }));
     };
     load();
   }, [selected, user]);
 
-  // Realtime subscription
+  // Realtime subscription: canal único por usuário (não recria a cada troca
+  // de conversa); a conversa aberta é lida do ref no momento do evento.
   useEffect(() => {
     if (!user) return;
     const channel = supabase
-      .channel('chat_messages_rt')
+      .channel(`chat_messages_rt_${user.id}`)
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'chat_messages' }, (payload) => {
         const m = payload.new as Message;
         const involves = m.sender_id === user.id || m.recipient_id === user.id;
         if (!involves) return;
-        if (selected && (m.sender_id === selected.user_id || m.recipient_id === selected.user_id)) {
-          void hydrateMessage(m).then(hydrated => setMessages(prev => prev.some(x => x.id === hydrated.id) ? prev : [...prev, hydrated]));
+        const open = selectedRef.current;
+        if (open && (m.sender_id === open.user_id || m.recipient_id === open.user_id)) {
+          void hydrateMessage(m).then(hydrated => {
+            if (selectedRef.current?.user_id !== open.user_id) return;
+            setMessages(prev => prev.some(x => x.id === hydrated.id) ? prev : [...prev, hydrated]);
+          });
           if (m.recipient_id === user.id) {
             void supabase.from('chat_messages').update({ read: true }).eq('id', m.id).eq('recipient_id', user.id);
-            setUnread(current => ({ ...current, [selected.user_id]: 0 }));
+            setUnread(current => ({ ...current, [open.user_id]: 0 }));
           }
         } else if (m.recipient_id === user.id) {
           setUnread(u => ({ ...u, [m.sender_id]: (u[m.sender_id] || 0) + 1 }));
@@ -211,7 +234,7 @@ const Chat = () => {
       })
       .subscribe();
     return () => { supabase.removeChannel(channel); };
-  }, [user, selected]);
+  }, [user]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -219,22 +242,27 @@ const Chat = () => {
 
   const send = async () => {
     if (!text.trim() || !selected || !user) return;
+    const recipientId = selected.user_id;
     const content = text.trim();
     setText('');
     const { data, error } = await supabase
       .from('chat_messages')
-      .insert({ sender_id: user.id, recipient_id: selected.user_id, content })
+      .insert({ sender_id: user.id, recipient_id: recipientId, content })
       .select()
       .single();
     if (error) {
       toast({ title: 'Erro ao enviar', description: error.message, variant: 'destructive' });
+      if (selectedRef.current?.user_id === recipientId) setText(content);
       return;
     }
-    if (data) setMessages(prev => prev.some(x => x.id === data.id) ? prev : [...prev, data]);
+    if (data && selectedRef.current?.user_id === recipientId) {
+      setMessages(prev => prev.some(x => x.id === data.id) ? prev : [...prev, data]);
+    }
   };
 
   const sendFile = async (file?: File) => {
     if (!file || !selected || !user) return;
+    const recipientId = selected.user_id;
     if (file.size > 25 * 1024 * 1024) {
       toast({ title: 'Arquivo muito grande', description: 'O limite é de 25 MB por arquivo.', variant: 'destructive' });
       return;
@@ -255,14 +283,16 @@ const Chat = () => {
       const media: ChatMedia = { type, path, name: file.name, mime: file.type || 'application/octet-stream', caption: text.trim() || undefined };
       const content = MEDIA_PREFIX + JSON.stringify(media);
       const { data, error } = await supabase.from('chat_messages')
-        .insert({ sender_id: user.id, recipient_id: selected.user_id, content })
+        .insert({ sender_id: user.id, recipient_id: recipientId, content })
         .select().single();
       if (error) throw error;
-      if (data) {
+      if (data && selectedRef.current?.user_id === recipientId) {
         const hydrated = await hydrateMessage(data as Message);
-        setMessages(prev => prev.some(m => m.id === hydrated.id) ? prev : [...prev, hydrated]);
+        if (selectedRef.current?.user_id === recipientId) {
+          setMessages(prev => prev.some(m => m.id === hydrated.id) ? prev : [...prev, hydrated]);
+        }
       }
-      setText('');
+      if (selectedRef.current?.user_id === recipientId) setText('');
       toast({ title: 'Mídia enviada' });
     } catch (error: any) {
       toast({ title: 'Falha ao enviar mídia', description: error?.message || 'Tente novamente.', variant: 'destructive' });

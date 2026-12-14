@@ -1,4 +1,8 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
+import { createClient } from "npm:@supabase/supabase-js@2";
+
+const MAX_MESSAGES = 50;
+const MAX_TOTAL_CHARS = 100_000;
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -9,7 +13,44 @@ serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
   try {
+    // Autenticação obrigatória: cada chamada consome créditos de IA.
+    // A anon/publishable key do site não basta — precisa de usuário logado.
+    const authHeader = req.headers.get("Authorization") ?? "";
+    if (!authHeader.startsWith("Bearer ")) {
+      return new Response(JSON.stringify({ error: "Não autenticado. Entre no CRM para gerar o texto." }), {
+        status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+    const supabase = createClient(
+      Deno.env.get("SUPABASE_URL")!,
+      Deno.env.get("SUPABASE_ANON_KEY")!,
+      { global: { headers: { Authorization: authHeader } } },
+    );
+    const { data: userData, error: userErr } = await supabase.auth.getUser();
+    if (userErr || !userData?.user) {
+      return new Response(JSON.stringify({ error: "Sessão inválida. Entre novamente no CRM." }), {
+        status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
     const { messages, type } = await req.json();
+
+    if (!Array.isArray(messages) || messages.length === 0) {
+      return new Response(JSON.stringify({ error: "Informe ao menos uma mensagem." }), {
+        status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+    const totalChars = messages.reduce(
+      (sum: number, m: any) => sum + String(m?.content ?? "").length,
+      0,
+    );
+    if (messages.length > MAX_MESSAGES || totalChars > MAX_TOTAL_CHARS) {
+      return new Response(JSON.stringify({
+        error: `Texto muito grande: máximo de ${MAX_MESSAGES} mensagens e ${MAX_TOTAL_CHARS.toLocaleString("pt-BR")} caracteres no total.`,
+      }), {
+        status: 413, headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
     const LOVABLE_API_KEY = Deno.env.get("LOVABLE_API_KEY");
     if (!LOVABLE_API_KEY) throw new Error("LOVABLE_API_KEY is not configured");
 

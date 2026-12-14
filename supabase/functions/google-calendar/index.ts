@@ -11,6 +11,82 @@ const GOOGLE_CLIENT_SECRET = Deno.env.get("GOOGLE_CALENDAR_CLIENT_SECRET")!;
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
 
+// Segredo para assinar o `state` do OAuth. Se GOOGLE_STATE_SECRET não estiver
+// configurado, reutiliza o client secret do Google (já existente nos Secrets),
+// para a correção valer sem depender de uma variável nova.
+const STATE_SECRET = Deno.env.get("GOOGLE_STATE_SECRET") || GOOGLE_CLIENT_SECRET;
+const STATE_TTL_MS = 10 * 60 * 1000;
+
+// Origens para onde o callback pode redirecionar o navegador.
+const ALLOWED_REDIRECT_ORIGINS = new Set([
+  "https://crm.futuresolucoes.com.br",
+  "https://spc-vision-boost.lovable.app",
+]);
+
+function isAllowedRedirectUri(uri: string): boolean {
+  try {
+    const parsed = new URL(uri);
+    if (ALLOWED_REDIRECT_ORIGINS.has(parsed.origin)) return true;
+    // Desenvolvimento local.
+    return parsed.protocol === "http:" &&
+      (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1");
+  } catch {
+    return false;
+  }
+}
+
+const base64UrlEncode = (bytes: Uint8Array) =>
+  btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+
+const base64UrlDecode = (value: string) => {
+  const padded = value.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(value.length / 4) * 4, "=");
+  return Uint8Array.from(atob(padded), (c) => c.charCodeAt(0));
+};
+
+async function stateKey(): Promise<CryptoKey> {
+  return crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(STATE_SECRET),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign", "verify"],
+  );
+}
+
+// State assinado: payload.exp/nonce + HMAC. Antes era base64 puro e o
+// callback confiava no user_id/redirect_uri enviados pelo chamador.
+async function signState(payload: Record<string, unknown>): Promise<string> {
+  const body = {
+    ...payload,
+    nonce: crypto.randomUUID(),
+    exp: Date.now() + STATE_TTL_MS,
+  };
+  const encoded = base64UrlEncode(new TextEncoder().encode(JSON.stringify(body)));
+  const signature = await crypto.subtle.sign("HMAC", await stateKey(), new TextEncoder().encode(encoded));
+  return `${encoded}.${base64UrlEncode(new Uint8Array(signature))}`;
+}
+
+async function verifyState(state: string): Promise<any | null> {
+  const [encoded, signature] = String(state || "").split(".");
+  if (!encoded || !signature) return null;
+  try {
+    const valid = await crypto.subtle.verify(
+      "HMAC",
+      await stateKey(),
+      base64UrlDecode(signature),
+      new TextEncoder().encode(encoded),
+    );
+    if (!valid) return null;
+    const payload = JSON.parse(new TextDecoder().decode(base64UrlDecode(encoded)));
+    if (!payload?.user_id || !payload?.nonce || typeof payload.exp !== "number" || payload.exp < Date.now()) {
+      return null;
+    }
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
 function getSupabaseClient(authHeader?: string) {
   return createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
 }
@@ -68,9 +144,16 @@ Deno.serve(async (req) => {
         return new Response("Missing code or state", { status: 400, headers: corsHeaders });
       }
 
-      const state = JSON.parse(atob(stateRaw));
+      const state = await verifyState(stateRaw);
+      if (!state) {
+        return new Response("State inválido ou expirado. Volte ao CRM e clique em conectar novamente.", {
+          status: 400, headers: corsHeaders,
+        });
+      }
       const callbackUserId = state.user_id;
-      const redirectUri = state.redirect_uri || "https://spc-vision-boost.lovable.app";
+      const redirectUri = isAllowedRedirectUri(state.redirect_uri || "")
+        ? state.redirect_uri
+        : "https://crm.futuresolucoes.com.br";
 
       const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
         method: "POST",
@@ -95,12 +178,18 @@ Deno.serve(async (req) => {
       const { data: previousTokens } = await supabase.from("google_calendar_tokens")
         .select("refresh_token").eq("user_id", callbackUserId).maybeSingle();
 
-      await supabase.from("google_calendar_tokens").upsert({
+      const { error: upsertError } = await supabase.from("google_calendar_tokens").upsert({
         user_id: callbackUserId,
         access_token: tokens.access_token,
         refresh_token: tokens.refresh_token || previousTokens?.refresh_token || "",
         expires_at: expiresAt,
       }, { onConflict: "user_id" });
+      if (upsertError) {
+        console.error("Erro ao salvar tokens do Google Calendar:", upsertError.message);
+        return new Response("Não foi possível salvar a conexão com o Google. Volte ao CRM e tente novamente.", {
+          status: 500, headers: corsHeaders,
+        });
+      }
 
       console.log("Tokens saved for user:", callbackUserId);
 
@@ -219,11 +308,14 @@ Deno.serve(async (req) => {
 
     // Generate OAuth URL
     if (action === "auth-url") {
-      const redirectUri = url.searchParams.get("redirect_uri") || url.origin;
+      const requestedRedirect = url.searchParams.get("redirect_uri") || "";
+      const redirectUri = isAllowedRedirectUri(requestedRedirect)
+        ? requestedRedirect
+        : "https://crm.futuresolucoes.com.br";
       const requestedPath = url.searchParams.get("return_path") || "/agenda";
       const returnPath = ["/agenda", "/campanhas/email"].includes(requestedPath) ? requestedPath : "/agenda";
       const includeGmail = url.searchParams.get("include_gmail") === "true";
-      const state = JSON.stringify({ user_id: userId, redirect_uri: redirectUri, return_path: returnPath });
+      const state = await signState({ user_id: userId, redirect_uri: redirectUri, return_path: returnPath });
       const authUrl = new URL("https://accounts.google.com/o/oauth2/v2/auth");
       authUrl.searchParams.set("client_id", GOOGLE_CLIENT_ID);
       authUrl.searchParams.set("redirect_uri", `${SUPABASE_URL}/functions/v1/google-calendar?action=callback`);
@@ -231,7 +323,7 @@ Deno.serve(async (req) => {
       authUrl.searchParams.set("scope", ["https://www.googleapis.com/auth/calendar", ...(includeGmail ? ["https://www.googleapis.com/auth/gmail.send"] : [])].join(" "));
       authUrl.searchParams.set("access_type", "offline");
       authUrl.searchParams.set("prompt", "consent");
-      authUrl.searchParams.set("state", btoa(state));
+      authUrl.searchParams.set("state", state);
 
       return new Response(JSON.stringify({ url: authUrl.toString() }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },

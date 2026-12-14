@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -57,6 +57,11 @@ const WhatsAppAjustes = () => {
   const [newName, setNewName] = useState('');
   const [creating, setCreating] = useState(false);
   const [qrOpen, setQrOpen] = useState<Instance | null>(null);
+  const qrPollRef = useRef<number | null>(null);
+  const stopQrPoll = () => {
+    if (qrPollRef.current !== null) { window.clearInterval(qrPollRef.current); qrPollRef.current = null; }
+  };
+  useEffect(() => stopQrPoll, []);
 
   /* ── Users (gestor only) ── */
   const [users, setUsers] = useState<UserRow[]>([]);
@@ -80,7 +85,10 @@ const WhatsAppAjustes = () => {
     const [r, l, inst] = await Promise.all([
       supabase.from('whatsapp_quick_replies').select('*').order('shortcut'),
       supabase.from('whatsapp_labels').select('*').order('name'),
-      supabase.from('whatsapp_instances').select('*').order('created_at', { ascending: false }),
+      // Colunas explícitas: token_instance é credencial e nunca vai ao navegador.
+      supabase.from('whatsapp_instances')
+        .select('id, name, status, phone, qr_code, ryze_instance_id')
+        .order('created_at', { ascending: false }),
     ]);
     setReplies(r.data || []);
     setLabels(l.data || []);
@@ -184,13 +192,17 @@ const WhatsAppAjustes = () => {
     } finally { setCreating(false); }
   };
 
-  // Observa a leitura do QR e finaliza a conexão (webhook + chats)
+  // Observa a leitura do QR e finaliza a conexão (webhook + chats).
+  // Um único polling por vez, parado ao fechar o diálogo ou sair da tela.
   const watchConnection = (inst: Instance) => {
-    const iv = setInterval(async () => {
+    stopQrPoll();
+    const startedAt = Date.now();
+    const iv = window.setInterval(async () => {
+      if (Date.now() - startedAt > 120000) { stopQrPoll(); return; }
       const s = await waha.status(inst.id).catch(() => null);
       const connected = s?.status === 'connected' || s?.raw?.connection?.state === 'open';
       if (connected) {
-        clearInterval(iv);
+        stopQrPoll();
         setQrOpen(null);
         await waha.registerWebhook(inst.id).catch((e: any) => toast({ title: 'WhatsApp conectado, mas webhook não configurado', description: e.message, variant: 'destructive' }));
         await waha.getChats(inst.id).catch((e: any) => toast({ title: 'Conectado, mas falhou a sincronização das conversas', description: e.message, variant: 'destructive' }));
@@ -198,7 +210,7 @@ const WhatsAppAjustes = () => {
         toast({ title: 'WhatsApp Conectado!', description: `Número: ${s?.phone || 'Dispositivo conectado'}` });
       }
     }, 3000);
-    setTimeout(() => clearInterval(iv), 120000);
+    qrPollRef.current = iv;
   };
 
   const handleConnect = async (inst: Instance) => {
@@ -602,7 +614,7 @@ const WhatsAppAjustes = () => {
       </Tabs>
 
       {/* ─── QR Code Modal ─── */}
-      <Dialog open={!!qrOpen} onOpenChange={o => !o && setQrOpen(null)}>
+      <Dialog open={!!qrOpen} onOpenChange={o => { if (!o) { stopQrPoll(); setQrOpen(null); } }}>
         <DialogContent className="max-w-sm text-center">
           <DialogHeader><DialogTitle>Escaneie o QR Code</DialogTitle></DialogHeader>
           <div className="flex flex-col items-center gap-3 py-4">

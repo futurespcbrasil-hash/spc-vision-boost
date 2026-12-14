@@ -259,7 +259,7 @@ export default function WhatsAppConversas() {
     if (!user) return;
     const { data, error } = await (supabase as any).from('whatsapp_instances')
       .select('id,name,status,phone,owner_id,provider,provider_instance_name')
-      .eq('owner_id', user.id).order('created_at', { ascending: false });
+      .eq('owner_id', user.id).order('created_at', { ascending: false }).limit(100);
     if (error) throw error;
     const available = (data || []) as Instance[];
     setInstances(available);
@@ -287,8 +287,13 @@ export default function WhatsAppConversas() {
       }
       // Respostas lentas de uma instância/consulta anterior não podem sobrescrever a lista atual.
       if (loadSequence !== chatLoadSequenceRef.current || targetInstanceId !== instanceId) return;
+      // Limite explícito com ordenação estável: sem ele o PostgREST corta em
+      // ~1000 linhas em silêncio. Paginação de verdade (carregar mais) ainda falta.
       const { data, error } = await (supabase as any).from('whatsapp_chats').select('*')
-        .eq('instance_id', targetInstanceId).order('last_message_at', { ascending: false, nullsFirst: false });
+        .eq('instance_id', targetInstanceId)
+        .order('last_message_at', { ascending: false, nullsFirst: false })
+        .order('id', { ascending: true })
+        .limit(500);
       if (error) throw error;
       if (loadSequence !== chatLoadSequenceRef.current || targetInstanceId !== instanceId) return;
       const rows = (data || []) as Chat[];
@@ -352,7 +357,7 @@ export default function WhatsAppConversas() {
     let cancelled = false;
     void (async () => {
       const { data, error } = await (supabase as any).from('whatsapp_agent_preferences')
-        .select('user_id,color');
+        .select('user_id,color').limit(200);
       if (cancelled) return;
       if (error) {
         console.warn('Não foi possível carregar as cores dos atendentes:', error.message);

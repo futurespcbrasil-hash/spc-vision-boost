@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -31,9 +31,17 @@ const WhatsAppInstancias = () => {
   const [newName, setNewName] = useState('');
   const [creating, setCreating] = useState(false);
   const [qrOpen, setQrOpen] = useState<Instance | null>(null);
+  const qrPollRef = useRef<number | null>(null);
+  const stopQrPoll = () => {
+    if (qrPollRef.current !== null) { window.clearInterval(qrPollRef.current); qrPollRef.current = null; }
+  };
+  useEffect(() => stopQrPoll, []);
 
   const load = async () => {
-    const { data } = await supabase.from('whatsapp_instances').select('*').order('created_at', { ascending: false });
+    // Colunas explícitas: token_instance é credencial e nunca vai ao navegador.
+    const { data } = await supabase.from('whatsapp_instances')
+      .select('id, name, status, phone, qr_code, ryze_instance_id, last_status_at')
+      .order('created_at', { ascending: false });
     setInstances((data as Instance[]) || []);
   };
 
@@ -76,12 +84,17 @@ const WhatsAppInstancias = () => {
       const qrCode = r.qr || r.raw?.base64 || r.raw?.data?.base64 || r.raw?.code;
       setQrOpen({ ...inst, qr_code: qrCode });
 
-      // Poll status every 3 seconds to auto-detect QR scan & login
-      const iv = setInterval(async () => {
+      // Poll status every 3 seconds to auto-detect QR scan & login.
+      // Um único polling por vez: para o anterior antes de criar outro,
+      // e para ao fechar o diálogo ou sair da tela (sem empilhar intervals).
+      stopQrPoll();
+      const startedAt = Date.now();
+      const iv = window.setInterval(async () => {
+        if (Date.now() - startedAt > 120000) { stopQrPoll(); return; }
         const s = await waha.status(inst.id).catch(() => null);
         const isConnected = s?.status === 'connected' || s?.raw?.connection?.state === 'open' || s?.raw?.connection?.state === 'connected';
         if (isConnected) {
-          clearInterval(iv);
+          stopQrPoll();
           setQrOpen(null);
           // Register webhook & sync chats automatically
           await waha.registerWebhook(inst.id).catch((e: any) => toast({ title: 'WhatsApp conectado, mas webhook não configurado', description: e.message, variant: 'destructive' }));
@@ -93,7 +106,7 @@ const WhatsAppInstancias = () => {
           });
         }
       }, 3000);
-      setTimeout(() => clearInterval(iv), 120000);
+      qrPollRef.current = iv;
     } catch (e: any) {
       toast({ title: 'Erro ao obter QR Code', description: e.message, variant: 'destructive' });
     } finally { setLoading(false); }
@@ -202,7 +215,7 @@ const WhatsAppInstancias = () => {
         )}
       </div>
 
-      <Dialog open={!!qrOpen} onOpenChange={o => !o && setQrOpen(null)}>
+      <Dialog open={!!qrOpen} onOpenChange={o => { if (!o) { stopQrPoll(); setQrOpen(null); } }}>
         <DialogContent className="max-w-sm text-center">
           <DialogHeader><DialogTitle>Escaneie o QR Code</DialogTitle></DialogHeader>
           <div className="flex flex-col items-center gap-3 py-4">

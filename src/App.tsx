@@ -104,7 +104,10 @@ const LegacyPortalRedirect = () => {
 const ProtectedRoutes = () => {
   const { user, loading, role } = useAuth();
 
-  if (loading) {
+  // Spinner only before the first session is known. If a user is already
+  // signed in, never unmount the routes for a background reload — that
+  // wipes in-progress typing (WhatsApp messages, forms) on tab switches.
+  if (loading && !user) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-background">
         <span className="animate-spin w-10 h-10 border-4 border-primary border-t-transparent rounded-full" />

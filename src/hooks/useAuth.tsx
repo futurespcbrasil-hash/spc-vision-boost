@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useRef, useState, ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, ReactNode } from 'react';
 import { supabase } from '@/integrations/supabase/client';
 import type { User, Session } from '@supabase/supabase-js';
 import { USER_MODULES } from '@/lib/userModules';
@@ -40,6 +40,8 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   const [modulePermissions, setModulePermissions] = useState<Record<string, boolean> | null>(null);
   const [loading, setLoading] = useState(true);
   const profileRequestId = useRef(0);
+  const lastUserIdRef = useRef<string | null>(null);
+  const hasLoadedOnceRef = useRef(false);
 
   // Use the User already delivered by Supabase Auth. Calling auth.getUser() here
   // would add another network request to the critical path after the profile queries.
@@ -88,12 +90,20 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     } catch (e) {
       if (requestId !== profileRequestId.current) return;
       console.error('fetchProfile error', e);
-      setProfile(null);
-      setRole('vendedor');
-      setModulePermissions({});
-      setAccountType(null);
+      // Falha de rede numa recarga em segundo plano não é "sem permissão":
+      // manter perfil/permissões já carregados em vez de zerar e desmontar
+      // a página em que o usuário está trabalhando.
+      if (!hasLoadedOnceRef.current) {
+        setProfile(null);
+        setRole('vendedor');
+        setModulePermissions({});
+        setAccountType(null);
+      }
     } finally {
-      if (requestId === profileRequestId.current) setLoading(false);
+      if (requestId === profileRequestId.current) {
+        hasLoadedOnceRef.current = true;
+        setLoading(false);
+      }
     }
   };
 
@@ -101,11 +111,24 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     // INITIAL_SESSION supplies the persisted session, so a second getSession() call
     // is unnecessary and can trigger duplicate profile/permission queries on startup.
     const { data: { subscription } } = supabase.auth.onAuthStateChange((event, sess) => {
-      setSession(sess);
-      setUser(sess?.user ?? null);
+      // Identidade estável: TOKEN_REFRESHED (e SIGNED_IN ao voltar para a
+      // aba) entregam objetos novos para o MESMO usuário. Trocar a referência
+      // fazia todo efeito com dependência [user] refazer canais realtime e
+      // consultas a cada renovação de token. Só troca se o id mudar ou se
+      // email/metadados mudarem de verdade (USER_UPDATED).
+      setUser(prev => {
+        const next = sess?.user ?? null;
+        if (!prev || !next || prev.id !== next.id) return next;
+        const unchanged = prev.email === next.email
+          && JSON.stringify(prev.user_metadata ?? {}) === JSON.stringify(next.user_metadata ?? {});
+        return unchanged ? prev : next;
+      });
+      setSession(prev => (prev?.access_token === sess?.access_token ? prev : sess));
 
       if (!sess?.user) {
         profileRequestId.current += 1;
+        lastUserIdRef.current = null;
+        hasLoadedOnceRef.current = false;
         setProfile(null);
         setRole('vendedor');
         setModulePermissions(null);
@@ -116,9 +139,16 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
 
       // A token refresh does not change roles or module permissions. Reload profile
       // data only when the session is initialized or the authenticated user changes.
-      if (event === 'INITIAL_SESSION' || event === 'SIGNED_IN' || event === 'USER_UPDATED') {
+      // SIGNED_IN also fires when the tab regains focus and Supabase revalidates
+      // the session — treating that as a fresh login set loading=true, which
+      // unmounted every route and wiped whatever the user was typing.
+      const sameUser = lastUserIdRef.current === sess.user.id;
+      if (event === 'INITIAL_SESSION' || ((event === 'SIGNED_IN' || event === 'USER_UPDATED') && !sameUser)) {
+        lastUserIdRef.current = sess.user.id;
         const requestId = ++profileRequestId.current;
-        setLoading(true);
+        // Only block the UI on the very first load. Later profile reloads
+        // happen in the background so pages keep their local state.
+        if (!hasLoadedOnceRef.current) setLoading(true);
         setTimeout(() => void fetchProfile(sess.user, requestId), 0);
       }
     });
@@ -129,12 +159,12 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     };
   }, []);
 
-  const signIn = async (email: string, password: string) => {
+  const signIn = useCallback(async (email: string, password: string) => {
     const { error } = await supabase.auth.signInWithPassword({ email, password });
     return { error };
-  };
+  }, []);
 
-  const signUp = async (email: string, password: string, displayName: string, selectedRole: AppRole) => {
+  const signUp = useCallback(async (email: string, password: string, displayName: string, selectedRole: AppRole) => {
     const { error } = await supabase.auth.signUp({
       email,
       password,
@@ -144,30 +174,33 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
       },
     });
     return { error };
-  };
+  }, []);
 
-  const signOut = async () => {
+  const signOut = useCallback(async () => {
     await supabase.auth.signOut();
-  };
+  }, []);
 
   // A conta responsável e os usuários com perfil Gestor podem administrar usuários.
   const canManageUsers = user?.email?.toLowerCase() === OWNER_EMAIL || role === 'gestor';
 
   // Para todos os demais usuários, o acesso é definido exclusivamente pelas
   // permissões salvas. Cargo Gestor/Atendimento não concede módulos implícitos.
-  const canAccessModule = (moduleKey: string) => {
+  const canAccessModule = useCallback((moduleKey: string) => {
     // Campanhas e o Manual do Emissor são liberados para todos os perfis autenticados.
     if (moduleKey === 'campaigns' || moduleKey === 'manual') return !!user;
     if (user?.email?.toLowerCase() === OWNER_EMAIL) return true;
     if (modulePermissions === null) return false;
     return modulePermissions[moduleKey] === true;
-  };
+  }, [user, modulePermissions]);
+
+  const value = useMemo<AuthContextType>(() => ({
+    user, session, profile, role, accountType, loading, canManageUsers,
+    modulePermissions, canAccessModule, signIn, signUp, signOut,
+  }), [user, session, profile, role, accountType, loading, canManageUsers,
+    modulePermissions, canAccessModule, signIn, signUp, signOut]);
 
   return (
-    <AuthContext.Provider value={{
-      user, session, profile, role, accountType, loading, canManageUsers,
-      modulePermissions, canAccessModule, signIn, signUp, signOut,
-    }}>
+    <AuthContext.Provider value={value}>
       {children}
     </AuthContext.Provider>
   );

@@ -24,6 +24,12 @@ async function invoke(action: string, payload: Record<string, unknown> = {}) {
   }
 
   if (data?.error) throw new Error(typeof data.error === 'string' ? data.error : JSON.stringify(data.error));
+  // A função pode responder HTTP 200 com { success: false }: isso é falha de
+  // envio, não sucesso. Sem esta checagem a bolha some como se tivesse enviado.
+  if (data?.success === false) {
+    const detail = data?.message ?? data?.details ?? 'A WAHA recusou a operação.';
+    throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
+  }
   return data;
 }
 
@@ -35,14 +41,14 @@ export const waha = {
   deleteInstance: (instance_id: string) => invoke('delete_instance', { instance_id }),
   status: (instance_id: string) => invoke('status', { instance_id }),
   registerWebhook: (instance_id: string) => invoke('register_webhook', { instance_id }),
-  sendText: (instance_id: string, number: string, text: string, reply_to?: string) =>
-    invoke('send_text', { instance_id, number, text, reply_to }),
+  sendText: (instance_id: string, number: string, text: string, reply_to?: string, client_message_id?: string) =>
+    invoke('send_text', { instance_id, number, text, reply_to, client_message_id }),
   editMessage: (instance_id: string, chat_id: string, message_id: string, text: string) =>
     invoke('edit_message', { instance_id, chat_id, message_id, text }),
   checkNumber: (instance_id: string, number: string) =>
     invoke('check_number', { instance_id, number }),
-  sendMedia: (instance_id: string, number: string, media_url: string, media_type: string, caption?: string, media_mime?: string, filename?: string) =>
-    invoke('send_media', { instance_id, number, media_url, media_type, caption, media_mime, filename }),
+  sendMedia: (instance_id: string, number: string, media_url: string, media_type: string, caption?: string, media_mime?: string, filename?: string, client_message_id?: string) =>
+    invoke('send_media', { instance_id, number, media_url, media_type, caption, media_mime, filename, client_message_id }),
   sendReaction: (instance_id: string, message_id: string, reaction: string) =>
     invoke('send_reaction', { instance_id, message_id, reaction }),
   getChats: (instance_id: string) => invoke('get_chats', { instance_id }),

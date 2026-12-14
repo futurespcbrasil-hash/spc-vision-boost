@@ -10,6 +10,34 @@ const SUPABASE_ANON_KEY = Deno.env.get('SUPABASE_ANON_KEY')!;
 
 const admin = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
 
+// Colunas seguras para devolver ao navegador — token_instance NUNCA sai daqui.
+const PUBLIC_INSTANCE_COLUMNS =
+  'id, owner_id, name, ryze_instance_id, status, phone, qr_code, last_status_at, created_at, updated_at';
+
+const OWNER_EMAIL = 'dalprapf1@gmail.com';
+
+// Remove recursivamente qualquer campo com cara de credencial das respostas
+// brutas da Ryze antes de devolvê-las ao navegador.
+function stripSecrets(value: any): any {
+  if (Array.isArray(value)) return value.map(stripSecrets);
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (/^(token|token_instance|tokenInstance|tokenInstancia|apikey|api_key|hash|secret)$/i.test(k)) continue;
+      out[k] = stripSecrets(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+async function isGestorOrOwner(userId: string, email?: string | null): Promise<boolean> {
+  if (email?.toLowerCase() === OWNER_EMAIL) return true;
+  const { data, error } = await admin.from('user_roles').select('role').eq('user_id', userId);
+  if (error) throw new Error('Não foi possível verificar suas permissões. Tente novamente.');
+  return (data || []).some((row: any) => row.role === 'gestor');
+}
+
 function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
     status,
@@ -133,9 +161,15 @@ function parseRemoteInstance(item: any) {
   };
 }
 
-async function getInstance(instanceId: string) {
-  const { data, error } = await admin.from('whatsapp_instances').select('*').eq('id', instanceId).maybeSingle();
-  if (error || !data) throw new Error('Instância não encontrada');
+// Busca a instância somente se ela pertencer ao usuário autenticado.
+// Gestor (ou o responsável principal) pode acessar todas. Sem isso, qualquer
+// login que soubesse um instance_id operava o WhatsApp de outra pessoa,
+// porque esta function usa service_role e ignora o RLS.
+async function getInstance(instanceId: string, userId: string, gestor: boolean) {
+  let query = admin.from('whatsapp_instances').select('*').eq('id', instanceId);
+  if (!gestor) query = query.eq('owner_id', userId);
+  const { data, error } = await query.maybeSingle();
+  if (error || !data) throw new Error('Instância não encontrada ou sem permissão.');
   return data;
 }
 
@@ -194,6 +228,7 @@ Deno.serve(async (req) => {
     const { data: userData, error: authErr } = await userClient.auth.getUser(jwt);
     if (authErr || !userData?.user) return json({ error: 'Não autorizado' }, 401);
     const userId = userData.user.id;
+    const gestor = await isGestorOrOwner(userId, userData.user.email);
 
     const body = await req.json().catch(() => ({}));
     const action = body.action as string;
@@ -207,8 +242,8 @@ Deno.serve(async (req) => {
       if (!rawName) return json({ error: 'Nome da instância é obrigatório' }, 400);
       const name = normalizeInstanceName(rawName);
 
-      // 1) Nome já usado localmente?
-      const { data: locals } = await admin.from('whatsapp_instances').select('*');
+      // 1) Nome já usado localmente? (nome é único na tabela; só o nome é lido)
+      const { data: locals } = await admin.from('whatsapp_instances').select('name');
       const localDup = (locals || []).find((i: any) => normalizeInstanceName(i.name) === name);
       if (localDup) return json({ error: `Já existe uma instância chamada "${localDup.name}". Escolha outro nome.` }, 409);
 
@@ -223,7 +258,7 @@ Deno.serve(async (req) => {
           token_instance: parsed.token_instance,
           status: parsed.status,
           phone: parsed.phone,
-        }).select('*').single();
+        }).select(PUBLIC_INSTANCE_COLUMNS).single();
         return json({ instance: recovered.data, recovered: true });
       }
 
@@ -235,7 +270,7 @@ Deno.serve(async (req) => {
 
       if (!r.ok) {
         const errorMsg = r.data?.error?.message || r.data?.message || r.data?.error || (typeof r.data === 'string' ? r.data : JSON.stringify(r.data));
-        return json({ error: `Erro ao criar instância no Ryze: ${errorMsg}`, details: r.data }, r.status);
+        return json({ error: `Erro ao criar instância no Ryze: ${errorMsg}`, details: stripSecrets(r.data) }, r.status);
       }
 
       const info = r.data.instance || r.data.data?.instance || r.data.data || r.data;
@@ -249,7 +284,7 @@ Deno.serve(async (req) => {
         token_instance: instToken,
         status: 'qr',
         phone: null,
-      }).select('*').single();
+      }).select(PUBLIC_INSTANCE_COLUMNS).single();
 
       if (inserted.error || !inserted.data) {
         // Rollback remoto para não deixar instância órfã na Ryze
@@ -278,9 +313,12 @@ Deno.serve(async (req) => {
     }
 
     // -------- RECONCILE ACCOUNT INSTANCES --------
+    // Somente gestor: esta ação enxerga a conta Ryze inteira. Antes, qualquer
+    // login recebia todas as instâncias (com token) e apagava as dos outros.
     if (action === 'sync_instances') {
+      if (!gestor) return json({ error: 'Somente um gestor pode sincronizar as instâncias da conta.' }, 403);
       const r = await ryzeFetch('/api/instance/list', { method: 'GET', token: TOKEN_ACCOUNT });
-      if (!r.ok) return json({ error: 'Não foi possível listar as instâncias da conta Ryze', details: r.data }, r.status);
+      if (!r.ok) return json({ error: 'Não foi possível listar as instâncias da conta Ryze', details: stripSecrets(r.data) }, r.status);
 
       const rawList = r.data?.instances || r.data?.data || (Array.isArray(r.data) ? r.data : []);
       const remoteItems = Array.isArray(rawList) ? rawList : (rawList ? [rawList] : []);
@@ -302,14 +340,16 @@ Deno.serve(async (req) => {
         };
         if (local) delete values.name; // preserva o nome amigável escolhido pelo usuário
         const result = local
-          ? await admin.from('whatsapp_instances').update(values).eq('id', local.id).select('*').single()
-          : await admin.from('whatsapp_instances').insert({ owner_id: userId, ...values }).select('*').single();
+          ? await admin.from('whatsapp_instances').update(values).eq('id', local.id).select(PUBLIC_INSTANCE_COLUMNS).single()
+          : await admin.from('whatsapp_instances').insert({ owner_id: userId, ...values }).select(PUBLIC_INSTANCE_COLUMNS).single();
         if (result.data) synced.push(result.data);
       }
 
-      // Remove localmente as instâncias que não existem mais na Ryze
+      // Remove localmente apenas as instâncias DO PRÓPRIO gestor que não
+      // existem mais na Ryze — nunca apaga instância de outro dono.
       const orphans = (localItems || []).filter((item: any) =>
-        !remoteNames.has(normalizeInstanceName(getRemoteInstanceName(item)))
+        item.owner_id === userId
+        && !remoteNames.has(normalizeInstanceName(getRemoteInstanceName(item)))
         && !remoteNames.has(normalizeInstanceName(item.name)));
       for (const orphan of orphans) {
         await admin.from('whatsapp_instances').delete().eq('id', orphan.id);
@@ -321,7 +361,7 @@ Deno.serve(async (req) => {
     // Everything below needs an existing instance
     const instanceId = body.instance_id as string;
     if (!instanceId) return json({ error: 'instance_id é obrigatório' }, 400);
-    const inst = await getInstance(instanceId);
+    const inst = await getInstance(instanceId, userId, gestor);
     const resolved = await resolveRemote(inst);
     const remoteName = resolved.name;
     const instToken = resolved.token || inst.token_instance || null;
@@ -354,7 +394,7 @@ Deno.serve(async (req) => {
       if (!r.ok) {
         const errObj = r.data?.error || r.data;
         const msg = errObj?.message || (typeof errObj === 'string' ? errObj : JSON.stringify(errObj));
-        return json({ error: `Erro ao obter QR Code da API Ryze: ${msg}`, details: r.data }, r.status);
+        return json({ error: `Erro ao obter QR Code da API Ryze: ${msg}`, details: stripSecrets(r.data) }, r.status);
       }
 
       const d = r.data;
@@ -362,7 +402,7 @@ Deno.serve(async (req) => {
       await admin.from('whatsapp_instances').update({
         qr_code: qrImage, status: 'qr', last_status_at: new Date().toISOString(),
       }).eq('id', instanceId);
-      return json({ qr: qrImage, raw: d });
+      return json({ qr: qrImage, raw: stripSecrets(d) });
     }
 
     // -------- STATUS --------
@@ -374,9 +414,9 @@ Deno.serve(async (req) => {
       if (!r.ok) {
         console.error('[ryze-proxy] Erro ao consultar status da instância', r.data);
         if (r.status === 404) {
-          return json({ error: 'A Ryze API retornou 404 (Not Found). Verifique se a instância ainda existe no painel da Ryze ou se a URL RYZE_BASE_URL está correta.', details: r.data }, r.status);
+          return json({ error: 'A Ryze API retornou 404 (Not Found). Verifique se a instância ainda existe no painel da Ryze ou se a URL RYZE_BASE_URL está correta.', details: stripSecrets(r.data) }, r.status);
         }
-        return json({ error: 'Erro de comunicação com a Ryze API ao verificar status', details: r.data }, r.status);
+        return json({ error: 'Erro de comunicação com a Ryze API ao verificar status', details: stripSecrets(r.data) }, r.status);
       }
 
       const list = r.data.instances || r.data.data || r.data;
@@ -392,7 +432,7 @@ Deno.serve(async (req) => {
         last_status_at: new Date().toISOString(),
         ...(status === 'connected' ? { qr_code: null } : {}),
       }).eq('id', instanceId);
-      return json({ status, phone, raw: item });
+      return json({ status, phone, raw: stripSecrets(item) });
     }
 
     // -------- DISCONNECT / LOGOUT --------
@@ -442,7 +482,7 @@ Deno.serve(async (req) => {
           mediaBase64: false,
         }),
       });
-      return json({ ok: r.ok, details: r.data });
+      return json({ ok: r.ok, details: stripSecrets(r.data) });
     }
 
     // -------- SEND TEXT --------
@@ -457,7 +497,7 @@ Deno.serve(async (req) => {
       });
       if (!r.ok) {
         const errorDetails = r.data?.error?.message || r.data?.message || r.data;
-        return json({ error: `Erro ao enviar mensagem via Ryze API: ${errorDetails}`, details: r.data }, r.status);
+        return json({ error: `Erro ao enviar mensagem via Ryze API: ${errorDetails}`, details: stripSecrets(r.data) }, r.status);
       }
 
       const md = r.data.data || r.data;
@@ -508,7 +548,7 @@ Deno.serve(async (req) => {
       });
       if (!r.ok) {
         const errorDetails = r.data?.error?.message || r.data?.message || r.data;
-        return json({ error: `Erro ao enviar mídia via Ryze API: ${errorDetails}`, details: r.data }, r.status);
+        return json({ error: `Erro ao enviar mídia via Ryze API: ${errorDetails}`, details: stripSecrets(r.data) }, r.status);
       }
 
       const md = r.data.data || r.data;
@@ -612,7 +652,7 @@ Deno.serve(async (req) => {
       if (!r.ok) {
         const errorDetails = r.data?.error?.message || r.data?.message || (typeof r.data === 'string' ? r.data : JSON.stringify(r.data));
         console.error(`[ryze-proxy] Erro no get_messages para ${waChatId}:`, errorDetails);
-        return json({ error: `Erro na Ryze API (get_messages): ${errorDetails}`, details: r.data }, r.status);
+        return json({ error: `Erro na Ryze API (get_messages): ${errorDetails}`, details: stripSecrets(r.data) }, r.status);
       }
 
       const arr = r.data.messages || r.data.data || (Array.isArray(r.data) ? r.data : []);
@@ -690,7 +730,7 @@ Deno.serve(async (req) => {
       if (!r.ok) {
         const errorDetails = r.data?.error?.message || r.data?.message || (typeof r.data === 'string' ? r.data : JSON.stringify(r.data));
         console.error('[ryze-proxy] Erro no get_contacts:', errorDetails);
-        return json({ error: `Erro na Ryze API (get_contacts): ${errorDetails}`, details: r.data }, r.status);
+        return json({ error: `Erro na Ryze API (get_contacts): ${errorDetails}`, details: stripSecrets(r.data) }, r.status);
       }
 
       const arr = r.data.contacts || r.data.data || (Array.isArray(r.data) ? r.data : []);

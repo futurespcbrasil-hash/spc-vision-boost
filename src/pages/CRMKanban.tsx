@@ -98,91 +98,81 @@ const CRMKanban = () => {
   }, []);
 
   // Mantém o Kanban sincronizado com a última atividade registrada nas conversas WhatsApp.
-  // A consulta usa o histórico já persistido no CRM e só atualiza leads com correspondência única.
+  // Conversas COM lead_id já são atualizadas pelo trigger do banco; este fallback
+  // atende apenas conversas antigas sem vínculo. Para não amplificar escrita por
+  // aba/cliente, cada evento processa SOMENTE a conversa do payload e escreve no
+  // máximo um lead; sem varredura completa nem refreshLeads integral por evento
+  // (o AppContext já recebe a alteração do lead via realtime).
   useEffect(() => {
-    if (authLoading || !user?.id || !Array.isArray(allLeadsRef.current) || allLeadsRef.current.length === 0) return;
+    if (authLoading || !user?.id) return;
     let cancelled = false;
-    let running = false;
     const normalizePhone = (value: string) => {
-      let digits = String(value || '').replace(/\\D/g, '');
+      let digits = String(value || '').replace(/\D/g, '');
       if (digits.startsWith('55') && (digits.length === 12 || digits.length === 13)) digits = digits.slice(2);
       if (digits.length === 11 && digits[2] === '9') digits = digits.slice(0, 2) + digits.slice(3);
       return digits.length >= 10 ? digits : '';
     };
-    const syncConversationInteractions = async () => {
-      if (running || document.visibilityState === 'hidden') return;
-      running = true;
+    // Atualiza last_interaction_at de UM lead se a conversa for mais recente.
+    const syncOneChat = async (chat: { lead_id?: string | null; contact_number?: string; last_message_at?: string }) => {
+      if (cancelled || chat.lead_id) return; // vinculado: trigger do banco cuida
+      const timestamp = String(chat.last_message_at || '');
+      const next = new Date(timestamp).getTime();
+      if (!timestamp || !Number.isFinite(next)) return;
+      const phone = normalizePhone(chat.contact_number || '');
+      if (!phone) return;
+      const matches = (allLeadsRef.current as Lead[]).filter(lead =>
+        [normalizePhone(lead.phone || ''), normalizePhone(lead.whatsapp || '')].includes(phone));
+      if (matches.length !== 1) return; // só correspondência única
+      const lead = matches[0];
+      const current = lead.lastInteractionAt ? new Date(lead.lastInteractionAt).getTime() : 0;
+      if (next <= current) return;
+      const { error: updateError } = await supabase.from('leads')
+        .update({ last_interaction_at: new Date(next).toISOString() }).eq('id', lead.id);
+      if (updateError) console.warn('[Kanban] Falha ao atualizar interação pelo WhatsApp:', updateError.message);
+    };
+    // Varredura inicial única e limitada (conversas recentes sem vínculo).
+    const initialSync = async () => {
+      if (document.visibilityState === 'hidden') return;
       try {
         const { data: chats, error } = await (supabase as any).from('whatsapp_chats')
           .select('lead_id,contact_number,last_message_at')
           .is('lead_id', null)
-          .not('last_message_at', 'is', null);
+          .not('last_message_at', 'is', null)
+          .order('last_message_at', { ascending: false })
+          .limit(200);
         if (error) throw error;
-        if (cancelled) return;
-        const latestByLead = new Map<string, string>();
-        const leadsByPhone = new Map<string, Lead[]>();
-        for (const lead of allLeadsRef.current as Lead[]) {
-          for (const phone of [normalizePhone(lead.phone || ''), normalizePhone(lead.whatsapp || '')].filter(Boolean)) {
-            const bucket = leadsByPhone.get(phone) || [];
-            if (!bucket.some(item => item.id === lead.id)) bucket.push(lead);
-            leadsByPhone.set(phone, bucket);
-          }
-        }
         for (const chat of (chats || []) as any[]) {
-          const timestamp = String(chat.last_message_at || '');
-          if (!timestamp || !Number.isFinite(new Date(timestamp).getTime())) continue;
-          let leadId = chat.lead_id || '';
-          if (!leadId) {
-            const phone = normalizePhone(chat.contact_number || '');
-            const matches = phone ? leadsByPhone.get(phone) || [] : [];
-            if (matches.length !== 1) continue;
-            leadId = matches[0].id;
-          }
-          const previous = latestByLead.get(leadId);
-          if (!previous || new Date(timestamp).getTime() > new Date(previous).getTime()) latestByLead.set(leadId, timestamp);
+          if (cancelled) return;
+          await syncOneChat(chat);
         }
-        let changed = false;
-        for (const [leadId, timestamp] of latestByLead) {
-          const lead = (allLeadsRef.current as Lead[]).find(item => item.id === leadId);
-          if (!lead) continue;
-          const current = lead.lastInteractionAt ? new Date(lead.lastInteractionAt).getTime() : 0;
-          const next = new Date(timestamp).getTime();
-          if (next <= current) continue;
-          const { error: updateError } = await supabase.from('leads')
-            .update({ last_interaction_at: new Date(next).toISOString() }).eq('id', leadId);
-          if (updateError) console.warn('[Kanban] Falha ao atualizar interação pelo WhatsApp:', updateError.message);
-          else changed = true;
-        }
-        if (changed && !cancelled) await refreshLeads();
       } catch (error) {
         console.warn('[Kanban] Não foi possível sincronizar interações WhatsApp:', error);
-      } finally {
-        running = false;
       }
     };
-    void syncConversationInteractions();
-    // Mensagens vinculadas já atualizam o lead pelo trigger do banco. Este fallback
-    // atende apenas conversas antigas sem lead_id e não precisa rodar a cada 30s.
-    const interval = window.setInterval(() => { void syncConversationInteractions(); }, 180000);
+    void initialSync();
+    // Eventos: debounce maior e apenas a conversa do payload (sem nova consulta).
+    const pendingChats = new Map<string, any>();
     let realtimeTimer: number | undefined;
-    const scheduleSync = () => {
+    const scheduleSync = (payload: any) => {
+      const row = payload?.new;
+      if (!row || row.lead_id) return;
+      pendingChats.set(String(row.id || row.contact_number || ''), row);
       if (realtimeTimer) window.clearTimeout(realtimeTimer);
-      realtimeTimer = window.setTimeout(() => { void syncConversationInteractions(); }, 1500);
+      realtimeTimer = window.setTimeout(() => {
+        const batch = [...pendingChats.values()];
+        pendingChats.clear();
+        void (async () => { for (const chat of batch) await syncOneChat(chat); })();
+      }, 5000);
     };
-    const onVisible = () => { if (document.visibilityState === 'visible') void syncConversationInteractions(); };
-    document.addEventListener('visibilitychange', onVisible);
     const channel = supabase.channel('kanban-whatsapp-interactions')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'whatsapp_chats' }, scheduleSync)
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'leads' }, scheduleSync)
       .subscribe();
     return () => {
       cancelled = true;
-      window.clearInterval(interval);
       if (realtimeTimer) window.clearTimeout(realtimeTimer);
-      document.removeEventListener('visibilitychange', onVisible);
       supabase.removeChannel(channel);
     };
-  }, [authLoading, user?.id, hasLeads, refreshLeads]);
+  }, [authLoading, user?.id]);
 
   const previousDraftFunnel = useRef(funnel);
   useEffect(() => {
@@ -263,7 +253,7 @@ const CRMKanban = () => {
     const loadAgentColors = async () => {
       const { data, error } = await (supabase as any)
         .from('whatsapp_agent_preferences')
-        .select('user_id,display_name,color');
+        .select('user_id,display_name,color').limit(200);
       if (error) {
         console.warn('[Kanban] Não foi possível carregar cores dos responsáveis:', error.message);
         return;
@@ -342,7 +332,8 @@ const CRMKanban = () => {
         .from('kanban_stages')
         .select('key,label')
         .eq('funnel', funnelKey)
-        .order('position', { ascending: true });
+        .order('position', { ascending: true })
+        .limit(200);
       if (!active) return;
       if (error) {
         console.error('Erro ao carregar etapas para edição:', error);
@@ -408,7 +399,8 @@ const CRMKanban = () => {
         .from('kanban_stages')
         .select('*')
         .eq('funnel', funnel)
-        .order('position', { ascending: true });
+        .order('position', { ascending: true })
+        .limit(200);
 
       if (error) {
         console.error('Erro ao carregar colunas:', error);
